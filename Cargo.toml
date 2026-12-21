@@ -1,0 +1,42 @@
+[package]
+name = "plaud-decode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Decode Plaud Note USB recordings and archive them as structured personal memos"
+license = "MIT"
+repository = "https://github.com/frett27/plaud-decode"
+homepage = "https://github.com/frett27/plaud-decode"
+readme = "README.md"
+keywords = ["plaud", "opus", "audio", "archive", "notes"]
+categories = ["command-line-utilities", "multimedia::audio"]
+default-run = "plaud"
+
+[lib]
+name = "plaud_decode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "plaud"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+directories = "6.0"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+walkdir = "3.0"
+eframe = { version = "0.38", optional = true }
+egui = { version = "0.38", optional = true }
+
+[dev-dependencies]
+tempfile = "3.0"

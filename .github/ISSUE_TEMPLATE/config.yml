@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage guide
+    url: https://github.com/frett27/plaud-decode#quick-start
+    about: Read the README before opening a question about install or first import.

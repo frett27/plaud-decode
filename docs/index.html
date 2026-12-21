@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plaud Decode — USB recordings to a personal archive</title>
+  <meta name="description" content="Local CLI and desktop tools that decode Plaud Note USB recordings into Ogg Opus and store structured personal memos.">
+  <style>
+    :root {
+      --bg: #101114;
+      --panel: #181a1f;
+      --line: #2a2e36;
+      --text: #eceef2;
+      --muted: #a7adb8;
+      --accent: #5aa2dc;
+      --call: #78be78;
+      --warn: #dcb450;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 "Segoe UI", "Helvetica Neue", sans-serif; }
+    a { color: var(--accent); }
+    img { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; display: block; }
+    .wrap { width: min(1080px, calc(100% - 32px)); margin: 0 auto; }
+    header { padding: 28px 0 12px; display: flex; justify-content: space-between; gap: 16px; align-items: center; }
+    header strong { letter-spacing: 0.02em; }
+    nav { display: flex; gap: 16px; flex-wrap: wrap; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover { color: var(--text); }
+    .hero { padding: 36px 0 20px; }
+    .hero h1 { font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.1; margin: 0 0 16px; }
+    .hero p { color: var(--muted); font-size: 1.15rem; max-width: 46rem; }
+    .cta { display: flex; gap: 12px; flex-wrap: wrap; margin: 24px 0 8px; }
+    .btn { display: inline-block; padding: 10px 16px; border-radius: 8px; text-decoration: none; border: 1px solid var(--line); color: var(--text); background: var(--panel); }
+    .btn.primary { background: var(--accent); color: #081018; border-color: var(--accent); font-weight: 650; }
+    .note { color: var(--muted); font-size: 0.92rem; }
+    section { padding: 36px 0; border-top: 1px solid var(--line); }
+    h2 { margin: 0 0 12px; font-size: 1.6rem; }
+    h3 { margin: 0 0 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+    .card p, li { color: var(--muted); }
+    pre, code { font-family: "DejaVu Sans Mono", ui-monospace, monospace; }
+    pre { background: #0b0c0f; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; overflow: auto; color: #d7dbe3; }
+    .split { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 20px; align-items: start; }
+    footer { padding: 28px 0 48px; color: var(--muted); border-top: 1px solid var(--line); }
+    @media (max-width: 800px) { .split { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <strong>Plaud Decode</strong>
+      <nav>
+        <a href="#start">Start</a>
+        <a href="#gui">Desktop</a>
+        <a href="#cli">CLI</a>
+        <a href="#archive">Archive</a>
+        <a href="https://github.com/frett27/plaud-decode">GitHub</a>
+      </nav>
+    </header>
+
+    <div class="hero">
+      <h1>Turn a USB Plaud Note into a local, searchable memo archive.</h1>
+      <p>Scan the recorder, decode concatenated Opus dumps into ordinary Ogg files, and keep each note or call with a title, tags, people, and status. The CLI and the desktop app share the same archive on disk.</p>
+      <div class="cta">
+        <a class="btn primary" href="#start">Build and import</a>
+        <a class="btn" href="https://github.com/frett27/plaud-decode">View the source</a>
+        <a class="btn" href="https://github.com/frett27/plaud-decode/issues">Open an issue</a>
+      </div>
+      <p class="note">Unofficial project. Works with USB <code>.ASR</code> dumps. Encrypted <code>PLAUD.AI</code> containers are left untouched.</p>
+    </div>
+
+    <p><img src="images/gui-overview.png" alt="Plaud Archive desktop window showing the device library, recording details, and memo editor"></p>
+
+    <section>
+      <h2>The full loop</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>1. Scan</h3>
+          <p>Plug the Note in over USB. The tools find the volume from <code>MODEL.txt</code> and the <code>NOTES/</code> and <code>CALLS/</code> folders.</p>
+        </div>
+        <div class="card">
+          <h3>2. Decode</h3>
+          <p>Each <code>.ASR</code> file is a run of 80-byte Opus packets, 20 ms each, 16 kHz mono. Decode wraps them as Ogg Opus.</p>
+        </div>
+        <div class="card">
+          <h3>3. Archive</h3>
+          <p>Import copies the source, writes <code>audio.ogg</code>, and creates <code>meta.json</code> plus a Markdown memo.</p>
+        </div>
+        <div class="card">
+          <h3>4. File</h3>
+          <p>Give the recording a title, project, tags, people, summary, and a status of inbox, reviewed, or archived.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="start">
+      <h2>Start here</h2>
+      <p class="note">Needs Rust 1.88+ and a Plaud Note that mounts as a disk. Linux is the primary desktop target.</p>
+      <pre>git clone git@github.com:frett27/plaud-decode.git
+cd plaud-decode
+cargo build --release
+./target/release/plaud scan
+./target/release/plaud list
+./target/release/plaud import
+./target/release/plaud gui</pre>
+      <p>No recorder on hand? Decode the checked-in fixture:</p>
+      <pre>cargo run -- decode testdata/sample.asr -o /tmp/sample.ogg</pre>
+    </section>
+
+    <section id="gui">
+      <h2>Desktop app</h2>
+      <div class="split">
+        <div>
+          <p>The window keeps three jobs visible at once: the library, the selected recording, and the memo. Import runs in the background. Playback opens the decoded Ogg file with the desktop player.</p>
+          <ul>
+            <li><strong>On device</strong> lists USB recordings and marks the ones already archived.</li>
+            <li><strong>Archive</strong> searches titles, tags, people, and notes.</li>
+            <li><strong>Import all</strong> walks every file currently on the volume.</li>
+            <li><strong>Save memo</strong> updates the catalog and the Markdown file together.</li>
+          </ul>
+        </div>
+        <img src="images/gui-memo.png" alt="Personal memo editor with title, project, tags, people, status, summary, and notes">
+      </div>
+    </section>
+
+    <section id="cli">
+      <h2>CLI</h2>
+      <p>Every GUI action has a command. Global flags <code>--device</code> and <code>--archive</code> override auto-detect and <code>~/Documents/PlaudArchive</code>.</p>
+      <p><img src="images/cli-session.png" alt="Example terminal session: scan, list, import, and catalog"></p>
+      <pre>plaud scan
+plaud list
+plaud decode recording.ASR -o note.ogg
+plaud import --id 1797600000
+plaud catalog --query review
+plaud memo 1797600000 --title "Design review" --tags "note,review" --status reviewed</pre>
+    </section>
+
+    <section id="archive">
+      <h2>What lands on disk</h2>
+      <pre>PlaudArchive/
+  catalog.json
+  device.json
+  recordings/notes/2026/12/18/1797600000/
+    source.asr
+    audio.ogg
+    meta.json
+    memo.md</pre>
+      <p>The archive stays readable without the app. <code>catalog.json</code> is the index; each folder keeps the original dump, playable audio, structured metadata, and a Markdown memo.</p>
+    </section>
+
+    <section>
+      <h2>Scope and contributions</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>In scope</h3>
+          <p>USB discovery, ASR framing, Ogg wrapping, local archive, CLI, and the egui desktop app.</p>
+        </div>
+        <div class="card">
+          <h3>Out of scope</h3>
+          <p>Cloud APIs, Bluetooth pairing, and decryption of <code>PLAUD.AI</code> containers.</p>
+        </div>
+        <div class="card">
+          <h3>Talk to others</h3>
+          <p>Open a GitHub issue for firmware layouts, mount paths, or UX notes. Omit serial numbers and recording content.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      MIT licensed. Source and issue tracker: <a href="https://github.com/frett27/plaud-decode">github.com/frett27/plaud-decode</a>
+    </footer>
+  </div>
+</body>
+</html>

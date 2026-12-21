@@ -1,0 +1,11 @@
+/target
+/archive
+*.ogg
+*.wav
+*.asr
+!testdata/**/*.asr
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
