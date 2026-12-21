@@ -275,6 +275,18 @@ impl Archive {
         self.root.join(&archived.relative_dir).join("audio.ogg")
     }
 
+    pub fn recording_dir_for(&self, archived: &ArchivedRecording) -> PathBuf {
+        self.root.join(&archived.relative_dir)
+    }
+
+    pub fn transcript_json_path(&self, archived: &ArchivedRecording) -> PathBuf {
+        self.recording_dir_for(archived).join("transcript.json")
+    }
+
+    pub fn transcript_markdown_path(&self, archived: &ArchivedRecording) -> PathBuf {
+        self.recording_dir_for(archived).join("transcript.md")
+    }
+
     fn write_device_snapshot(&self, device: &DeviceInfo) -> Result<()> {
         let path = self.root.join("device.json");
         fs::write(path, serde_json::to_string_pretty(device)?)?;

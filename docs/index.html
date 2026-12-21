@@ -43,6 +43,14 @@
     pre { background: #0b0c0f; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; overflow: auto; color: #d7dbe3; }
     .split { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 20px; align-items: start; }
     footer { padding: 28px 0 48px; color: var(--muted); border-top: 1px solid var(--line); }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0 8px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--text); font-weight: 650; }
+    td { color: var(--muted); }
+    .callout { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 12px; padding: 16px 18px; margin: 16px 0 0; }
+    .callout p { margin: 0 0 8px; color: var(--muted); }
+    .callout p:last-child { margin: 0; }
+    ul.plain { padding-left: 1.2rem; }
     @media (max-width: 800px) { .split { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -51,10 +59,12 @@
     <header>
       <strong>Plaud Decode</strong>
       <nav>
+        <a href="#device">Device</a>
         <a href="#start">Start</a>
         <a href="#gui">Desktop</a>
         <a href="#cli">CLI</a>
         <a href="#archive">Archive</a>
+        <a href="https://www.plaud.ai/products/plaud-note-ai-voice-recorder">Plaud Note</a>
         <a href="https://github.com/frett27/plaud-decode">GitHub</a>
       </nav>
     </header>
@@ -64,13 +74,67 @@
       <p>Scan the recorder, decode concatenated Opus dumps into ordinary Ogg files, and keep each note or call with a title, tags, people, and status. The CLI and the desktop app share the same archive on disk.</p>
       <div class="cta">
         <a class="btn primary" href="#start">Build and import</a>
+        <a class="btn" href="https://www.plaud.ai/products/plaud-note-ai-voice-recorder">Plaud Note on plaud.ai</a>
         <a class="btn" href="https://github.com/frett27/plaud-decode">View the source</a>
         <a class="btn" href="https://github.com/frett27/plaud-decode/issues">Open an issue</a>
       </div>
-      <p class="note">Unofficial project. Works with USB <code>.ASR</code> dumps. Encrypted <code>PLAUD.AI</code> containers are left untouched.</p>
+      <p class="note">Unofficial project. Works with USB <code>.ASR</code> dumps from a Plaud Note. Encrypted <code>PLAUD.AI</code> containers are left untouched. Device specs and firmware policy come from Plaud.</p>
     </div>
 
     <p><img src="images/gui-overview.png" alt="Plaud Archive desktop window showing the device library, recording details, and memo editor"></p>
+
+    <section id="device">
+      <h2>The Plaud Note</h2>
+      <p>Plaud Decode is built around the <strong>Plaud Note</strong>, Plaud’s credit-card-sized AI voice recorder for in-person conversations and phone calls. Official product pages describe the hardware, the Plaud App workflow, and Plaud Intelligence. This site describes the local USB archive tools.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>Official product</h3>
+          <p><a href="https://www.plaud.ai/">plaud.ai</a> is Plaud’s site. The Note product page is <a href="https://www.plaud.ai/products/plaud-note-ai-voice-recorder">Plaud Note AI voice recorder</a>. Feature walkthrough: <a href="https://www.plaud.ai/pages/plaud-note-ai-notetaking-device">Plaud Note AI note-taking device</a>.</p>
+        </div>
+        <div class="card">
+          <h3>Device family</h3>
+          <p>Plaud also sells Note Pro, NotePin, NotePin S, and Plaud One. Compare them on <a href="https://www.plaud.ai/pages/plaud-device-comparison">Plaud device comparison</a>. This project targets Plaud Note volumes that still mount as USB storage.</p>
+        </div>
+        <div class="card">
+          <h3>Help center</h3>
+          <p>Firmware, USB access, and laptop recognition are documented by Plaud at <a href="https://support.plaud.ai/">support.plaud.ai</a>.</p>
+        </div>
+      </div>
+
+      <h3 style="margin-top: 28px;">Abilities Plaud publishes for the Note</h3>
+      <ul class="plain">
+        <li>Dual-mode recording: in-person meetings, and phone calls when the Note sits on the phone in the magnetic case.</li>
+        <li>Press to record and press to highlight, with text and image context in the Plaud apps.</li>
+        <li>64 GB local storage, up to 30 hours of continuous recording, and up to 60 days of standby.</li>
+        <li>Published hardware: 3.37 × 2.13 × 0.12 in, 1.06 oz, 400 mAh, BLE 5.2 / Wi-Fi, two MEMS microphones plus one VPU, about 9.8 ft pickup.</li>
+        <li>Transfer to the Plaud App over Bluetooth or Wi-Fi, then Plaud App, Plaud Web, and Plaud Desktop.</li>
+        <li>Plaud Intelligence: multilingual transcription, speaker labels, AI summaries, Ask Plaud, AutoFlow, and export.</li>
+      </ul>
+      <p class="note">Those abilities belong to Plaud’s product and apps. Specs can change; use the official pages above as the source of truth.</p>
+
+      <h3 style="margin-top: 28px;">Two workflows</h3>
+      <table>
+        <thead>
+          <tr><th>Path</th><th>What happens</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Official Plaud path</td>
+            <td>Record on the Note, transfer through the Plaud App over Bluetooth or Wi-Fi, then transcribe, summarize, and search in Plaud App, Plaud Web, or Plaud Desktop.</td>
+          </tr>
+          <tr>
+            <td>Plaud Decode path</td>
+            <td>When the Note still mounts as a disk, scan <code>NOTES/</code> and <code>CALLS/</code>, decode <code>.ASR</code> Opus dumps to Ogg, transcribe locally, and keep a personal memo archive on your machine.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout">
+        <p><strong>Current USB context.</strong> Plaud support states that Plaud Note firmware V2.1 or later does not support USB file access. Recordings then move through the Plaud App.</p>
+        <p>On firmware earlier than V2.1, Plaud support says to turn on <strong>Access via USB</strong> in the Plaud App, then connect the original cable. <code>plaud scan</code> prints the firmware stamp from <code>MODEL.txt</code> when the volume mounts.</p>
+        <p>Plaud Note Pro uses the cable for charging; Plaud documents App transfer for that model. Details: <a href="https://support.plaud.ai/hc/en-us/articles/8127779432079-Why-can-t-I-see-my-recordings-after-I-plug-the-device-into-my-PC">USB recordings on a PC</a> and <a href="https://support.plaud.ai/hc/en-us/articles/12334579722767-Laptop-doesn-t-recognize-Plaud-Note">laptop recognition</a>.</p>
+      </div>
+    </section>
 
     <section>
       <h2>The full loop</h2>
@@ -96,7 +160,7 @@
 
     <section id="start">
       <h2>Start here</h2>
-      <p class="note">Needs Rust 1.88+ and a Plaud Note that mounts as a disk. Linux is the primary desktop target.</p>
+      <p class="note">Needs Rust 1.88+ and a Plaud Note that still mounts as a disk. Plaud documents USB file access for Note firmware earlier than V2.1, with Access via USB enabled in the Plaud App. Linux is the primary desktop target.</p>
       <pre>git clone git@github.com:frett27/plaud-decode.git
 cd plaud-decode
 cargo build --release
@@ -118,6 +182,7 @@ cargo build --release
             <li><strong>Archive</strong> searches titles, tags, people, and notes.</li>
             <li><strong>Import all</strong> walks every file currently on the volume.</li>
             <li><strong>Save memo</strong> updates the catalog and the Markdown file together.</li>
+            <li><strong>Transcribe & resume</strong> runs local Whisper, speaker clustering, and an Ollama summary.</li>
           </ul>
         </div>
         <img src="images/gui-memo.png" alt="Personal memo editor with title, project, tags, people, status, summary, and notes">
@@ -133,7 +198,9 @@ plaud list
 plaud decode recording.ASR -o note.ogg
 plaud import --id 1797600000
 plaud catalog --query review
-plaud memo 1797600000 --title "Design review" --tags "note,review" --status reviewed</pre>
+plaud memo 1797600000 --title "Design review" --tags "note,review" --status reviewed
+plaud speech setup
+plaud transcribe 1797600000</pre>
     </section>
 
     <section id="archive">
@@ -144,6 +211,8 @@ plaud memo 1797600000 --title "Design review" --tags "note,review" --status revi
   recordings/notes/2026/12/18/1797600000/
     source.asr
     audio.ogg
+    transcript.json
+    transcript.md
     meta.json
     memo.md</pre>
       <p>The archive stays readable without the app. <code>catalog.json</code> is the index; each folder keeps the original dump, playable audio, structured metadata, and a Markdown memo.</p>
@@ -154,21 +223,21 @@ plaud memo 1797600000 --title "Design review" --tags "note,review" --status revi
       <div class="grid">
         <div class="card">
           <h3>In scope</h3>
-          <p>USB discovery, ASR framing, Ogg wrapping, local archive, CLI, and the egui desktop app.</p>
+          <p>USB discovery, ASR framing, Ogg wrapping, local archive, local transcription, CLI, and the egui desktop app.</p>
         </div>
         <div class="card">
-          <h3>Out of scope</h3>
-          <p>Cloud APIs, Bluetooth pairing, and decryption of <code>PLAUD.AI</code> containers.</p>
+          <h3>Official Plaud path</h3>
+          <p>Bluetooth and Wi-Fi transfer, Plaud Intelligence, Plaud App, Plaud Web, and Plaud Desktop stay with Plaud. See <a href="https://www.plaud.ai/">plaud.ai</a>.</p>
         </div>
         <div class="card">
           <h3>Talk to others</h3>
-          <p>Open a GitHub issue for firmware layouts, mount paths, or UX notes. Omit serial numbers and recording content.</p>
+          <p>Open a GitHub issue for firmware layouts, mount paths, or UX notes. Omit serial numbers and recording content. Device support questions belong at <a href="https://support.plaud.ai/">support.plaud.ai</a>.</p>
         </div>
       </div>
     </section>
 
     <footer>
-      MIT licensed. Source and issue tracker: <a href="https://github.com/frett27/plaud-decode">github.com/frett27/plaud-decode</a>
+      MIT licensed. Unofficial project, not affiliated with Plaud Inc. Device and firmware information: <a href="https://www.plaud.ai/">plaud.ai</a> and <a href="https://support.plaud.ai/">support.plaud.ai</a>. Source and issue tracker: <a href="https://github.com/frett27/plaud-decode">github.com/frett27/plaud-decode</a>
     </footer>
   </div>
 </body>

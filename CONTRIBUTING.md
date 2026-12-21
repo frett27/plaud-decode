@@ -5,9 +5,11 @@ Thanks for helping improve Plaud Decode. Issues and pull requests are welcome.
 ## Ways to contribute
 
 - Report a firmware, mount path, or `.ASR` layout that the tools do not yet handle
+- Keep official device specs and USB policy linked to [plaud.ai](https://www.plaud.ai/) and [support.plaud.ai](https://support.plaud.ai/)
 - Improve device discovery on Linux, macOS, or other desktops
 - Tighten the CLI, GUI, archive format, or documentation
 - Add tests that run without a physical recorder attached
+- Update [`specs/`](specs/README.md) when a function is added, split, or changed
 
 Please keep recordings, serial numbers, and personal memos out of issues and pull requests.
 
@@ -19,6 +21,8 @@ cd plaud-decode
 cargo test
 cargo run -- --help
 cargo run -- gui
+cargo run -- speech setup
+cargo run -- transcribe --help
 ```
 
 CLI-only build:

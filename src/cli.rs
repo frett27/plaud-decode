@@ -7,12 +7,17 @@ use plaud_decode::archive::{format_duration, split_csv};
 use plaud_decode::asr::decode_asr_file;
 use plaud_decode::device::{discover_devices, discover_first, list_recordings, open_device};
 use plaud_decode::ogg::write_ogg_opus;
+use plaud_decode::speech::{
+    format_timestamp, load_archived_transcript, setup_speech, transcribe_archived,
+    TranscribeOptions,
+};
 use plaud_decode::{Archive, Memo};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "plaud",
     about = "Decode a USB Plaud Note and archive recordings as structured memos",
+    after_help = "Official Plaud Note product pages: https://www.plaud.ai/products/plaud-note-ai-voice-recorder\nUSB access notes: https://support.plaud.ai/hc/en-us/articles/8127779432079-Why-can-t-I-see-my-recordings-after-I-plug-the-device-into-my-PC",
     version
 )]
 pub struct Cli {
@@ -71,6 +76,45 @@ pub enum Command {
         #[arg(long)]
         status: Option<String>,
     },
+    /// Install the local Whisper / speaker / summary toolchain
+    Speech {
+        #[command(subcommand)]
+        action: SpeechCommand,
+    },
+    /// Transcribe archived recordings and write a resume
+    Transcribe {
+        /// Archived recording id
+        id: Option<String>,
+        /// Transcribe every recording in the archive
+        #[arg(long)]
+        all: bool,
+        /// Whisper model name (tiny, base, small, medium, large-v3)
+        #[arg(long, default_value = "small")]
+        model: String,
+        /// Force a new transcription even if transcript.json already exists
+        #[arg(long)]
+        force: bool,
+        /// Skip speaker clustering
+        #[arg(long)]
+        no_diarize: bool,
+        /// Skip the Ollama resume
+        #[arg(long)]
+        no_summary: bool,
+        /// Spoken language hint, for example en or fr
+        #[arg(long)]
+        language: Option<String>,
+    },
+    /// Show timed transcript sentences for an archived recording
+    Transcript {
+        /// Archived recording id
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SpeechCommand {
+    /// Create the local speech virtualenv and download Python dependencies
+    Setup,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -103,7 +147,102 @@ pub fn run(cli: Cli) -> Result<()> {
                 status,
             },
         ),
+        Command::Speech {
+            action: SpeechCommand::Setup,
+        } => cmd_speech_setup(),
+        Command::Transcribe {
+            id,
+            all,
+            model,
+            force,
+            no_diarize,
+            no_summary,
+            language,
+        } => cmd_transcribe(
+            cli.archive,
+            id,
+            all,
+            TranscribeOptions {
+                model,
+                language,
+                diarize: !no_diarize,
+                summarize: !no_summary,
+                force,
+            },
+        ),
+        Command::Transcript { id } => cmd_transcript(cli.archive, id),
     }
+}
+
+fn cmd_speech_setup() -> Result<()> {
+    let home = setup_speech()?;
+    println!("speech tools ready in {}", home.display());
+    Ok(())
+}
+
+fn cmd_transcribe(
+    archive: Option<PathBuf>,
+    id: Option<String>,
+    all: bool,
+    options: TranscribeOptions,
+) -> Result<()> {
+    let archive = Archive::open(archive_root(archive))?;
+    let catalog = archive.load_catalog()?;
+    let ids: Vec<String> = if all {
+        catalog.recordings.iter().map(|r| r.id.clone()).collect()
+    } else if let Some(id) = id {
+        vec![id]
+    } else {
+        anyhow::bail!("pass a recording id or --all");
+    };
+    if ids.is_empty() {
+        anyhow::bail!("archive is empty");
+    }
+    for id in ids {
+        let (archived, transcript) = transcribe_archived(&archive, &id, &options)?;
+        println!(
+            "transcribed {}  {}  speakers: {}",
+            archived.id,
+            archived.memo.title,
+            transcript.speakers.join(", ")
+        );
+        if let Some(summary) = transcript.summary {
+            println!("{summary}");
+        }
+        println!(
+            "wrote {}",
+            archive.transcript_markdown_path(&archived).display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_transcript(archive: Option<PathBuf>, id: String) -> Result<()> {
+    let archive = Archive::open(archive_root(archive))?;
+    let catalog = archive.load_catalog()?;
+    let archived = archive.find(&catalog, &id)?;
+    let Some(transcript) = load_archived_transcript(&archive, archived)? else {
+        anyhow::bail!("no transcript.json for {id}; run `plaud transcribe {id}` first");
+    };
+    println!(
+        "{}  {}  language {}  {} sentences  {} words",
+        archived.id,
+        archived.memo.title,
+        transcript.language,
+        transcript.segments.len(),
+        transcript.words.len()
+    );
+    for (index, segment) in transcript.segments.iter().enumerate() {
+        println!(
+            "{:>3}  {} – {}  {}: {}",
+            index + 1,
+            format_timestamp(segment.start),
+            format_timestamp(segment.end),
+            segment.speaker,
+            segment.text.trim()
+        );
+    }
+    Ok(())
 }
 
 fn archive_root(explicit: Option<PathBuf>) -> PathBuf {

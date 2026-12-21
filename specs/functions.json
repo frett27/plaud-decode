@@ -1,0 +1,353 @@
+{
+  "system": "plaud-decode",
+  "version": "0.1.0",
+  "purpose": "Local USB Plaud Note archive with decode, memo, transcription, speakers, and resume",
+  "defaults": {
+    "archive": "~/Documents/PlaudArchive",
+    "speech_home": "~/.local/share/plaud-decode/speech",
+    "whisper_model": "small",
+    "ollama_model": "qwen3.5:4b"
+  },
+  "entities": [
+    "DeviceInfo",
+    "DeviceRecording",
+    "AsrAudio",
+    "Archive",
+    "Catalog",
+    "ArchivedRecording",
+    "Memo",
+    "Transcript",
+    "TranscriptSegment"
+  ],
+  "functions": [
+    {
+      "id": "F-DEV-01",
+      "name": "Discover volumes",
+      "layer": "device",
+      "inputs": ["candidate mount roots"],
+      "outputs": ["DeviceInfo[]"],
+      "impl": "device::discover_devices"
+    },
+    {
+      "id": "F-DEV-02",
+      "name": "Open volume",
+      "layer": "device",
+      "inputs": ["path"],
+      "outputs": ["DeviceInfo"],
+      "errors": ["NotADevice"],
+      "impl": "device::open_device"
+    },
+    {
+      "id": "F-DEV-03",
+      "name": "Read identity",
+      "layer": "device",
+      "inputs": ["MODEL.txt"],
+      "outputs": ["model", "firmware", "serial"],
+      "impl": "device::read_model_txt"
+    },
+    {
+      "id": "F-DEV-04",
+      "name": "List recordings",
+      "layer": "device",
+      "inputs": ["DeviceInfo"],
+      "outputs": ["DeviceRecording[]"],
+      "impl": "device::list_recordings"
+    },
+    {
+      "id": "F-AUD-01",
+      "name": "Detect container",
+      "layer": "audio",
+      "inputs": ["bytes"],
+      "outputs": ["asr|encrypted|invalid"],
+      "impl": "asr::looks_like_plaud_ai"
+    },
+    {
+      "id": "F-AUD-02",
+      "name": "Inspect ASR",
+      "layer": "audio",
+      "inputs": ["asr path"],
+      "outputs": ["size", "frames", "duration"],
+      "errors": ["EmptyAsr", "BadAsrSize", "EncryptedContainer"],
+      "impl": "asr::inspect_asr_file"
+    },
+    {
+      "id": "F-AUD-03",
+      "name": "Decode ASR",
+      "layer": "audio",
+      "inputs": ["asr path or bytes"],
+      "outputs": ["AsrAudio"],
+      "errors": ["EmptyAsr", "BadAsrSize", "EncryptedContainer"],
+      "impl": "asr::decode_asr_file"
+    },
+    {
+      "id": "F-AUD-04",
+      "name": "Wrap Ogg Opus",
+      "layer": "audio",
+      "inputs": ["AsrAudio", "output path"],
+      "outputs": ["audio.ogg"],
+      "impl": "ogg::write_ogg_opus"
+    },
+    {
+      "id": "F-ARC-01",
+      "name": "Open archive",
+      "layer": "archive",
+      "inputs": ["optional root"],
+      "outputs": ["Archive"],
+      "impl": "Archive::open"
+    },
+    {
+      "id": "F-ARC-02",
+      "name": "Import recording",
+      "layer": "archive",
+      "inputs": ["Archive", "DeviceInfo", "DeviceRecording"],
+      "outputs": ["ArchivedRecording"],
+      "rules": ["idempotent by id", "idempotent by sha256"],
+      "composes": ["F-AUD-03", "F-AUD-04", "F-ARC-04", "F-ARC-07"],
+      "impl": "Archive::import_recording"
+    },
+    {
+      "id": "F-ARC-03",
+      "name": "Import many",
+      "layer": "archive",
+      "inputs": ["DeviceInfo", "DeviceRecording[]"],
+      "outputs": ["ArchivedRecording[]"],
+      "composes": ["F-ARC-02"],
+      "impl": "Archive::import_all"
+    },
+    {
+      "id": "F-ARC-04",
+      "name": "Load or save catalog",
+      "layer": "archive",
+      "inputs": ["Archive"],
+      "outputs": ["Catalog"],
+      "impl": "Archive::load_catalog"
+    },
+    {
+      "id": "F-ARC-05",
+      "name": "Find recording",
+      "layer": "archive",
+      "inputs": ["Catalog", "id"],
+      "outputs": ["ArchivedRecording"],
+      "errors": ["NotArchived"],
+      "impl": "Archive::find"
+    },
+    {
+      "id": "F-ARC-06",
+      "name": "Search catalog",
+      "layer": "archive",
+      "inputs": ["query"],
+      "outputs": ["ArchivedRecording[]"],
+      "impl": "ArchivedRecording::matches_query"
+    },
+    {
+      "id": "F-ARC-07",
+      "name": "Update memo",
+      "layer": "archive",
+      "inputs": ["id", "Memo"],
+      "outputs": ["ArchivedRecording"],
+      "impl": "Archive::update_memo"
+    },
+    {
+      "id": "F-ARC-08",
+      "name": "Resolve artifact paths",
+      "layer": "archive",
+      "inputs": ["ArchivedRecording"],
+      "outputs": ["audio path", "transcript paths"],
+      "impl": "Archive::audio_path"
+    },
+    {
+      "id": "F-SPH-01",
+      "name": "Setup speech environment",
+      "layer": "speech",
+      "inputs": ["optional speech home"],
+      "outputs": ["speech home"],
+      "impl": "speech::setup_speech"
+    },
+    {
+      "id": "F-SPH-02",
+      "name": "Ensure speech ready",
+      "layer": "speech",
+      "inputs": ["speech home"],
+      "outputs": ["ready"],
+      "impl": "speech::ensure_speech_ready"
+    },
+    {
+      "id": "F-SPH-03",
+      "name": "Transcribe archived recording",
+      "layer": "speech",
+      "inputs": ["Archive", "id", "TranscribeOptions"],
+      "outputs": ["ArchivedRecording", "Transcript"],
+      "composes": ["F-SPH-02", "F-SPH-04", "F-SPH-05", "F-SPH-06", "F-SPH-07", "F-SPH-08"],
+      "impl": "speech::transcribe_archived"
+    },
+    {
+      "id": "F-SPH-04",
+      "name": "Convert audio",
+      "layer": "speech",
+      "inputs": ["audio.ogg"],
+      "outputs": ["16 kHz wav"],
+      "impl": "speech/transcribe.py::convert_to_wav"
+    },
+    {
+      "id": "F-SPH-05",
+      "name": "Whisper decode",
+      "layer": "speech",
+      "inputs": ["wav", "model", "language"],
+      "outputs": ["words[]", "language"],
+      "impl": "speech/transcribe.py::transcribe_whisper"
+    },
+    {
+      "id": "F-SPH-06",
+      "name": "Cluster speakers",
+      "layer": "speech",
+      "inputs": ["wav", "words[]"],
+      "outputs": ["segments[]", "speakers[]"],
+      "impl": "speech/transcribe.py::diarize_words"
+    },
+    {
+      "id": "F-SPH-07",
+      "name": "Write resume",
+      "layer": "speech",
+      "inputs": ["transcript text", "ollama model"],
+      "outputs": ["summary"],
+      "impl": "speech/transcribe.py::summarize_with_ollama"
+    },
+    {
+      "id": "F-SPH-08",
+      "name": "Apply transcript to memo",
+      "layer": "speech",
+      "inputs": ["ArchivedRecording", "Transcript"],
+      "outputs": ["ArchivedRecording"],
+      "rules": ["fill empty summary, notes, people only"],
+      "impl": "speech::apply_transcript_to_memo"
+    },
+    {
+      "id": "F-CLI-01",
+      "name": "CLI scan",
+      "layer": "cli",
+      "composes": ["F-DEV-01", "F-DEV-02", "F-DEV-04"],
+      "impl": "cli::cmd_scan"
+    },
+    {
+      "id": "F-CLI-02",
+      "name": "CLI list",
+      "layer": "cli",
+      "composes": ["F-DEV-01", "F-DEV-02", "F-DEV-04"],
+      "impl": "cli::cmd_list"
+    },
+    {
+      "id": "F-CLI-03",
+      "name": "CLI decode",
+      "layer": "cli",
+      "composes": ["F-AUD-03", "F-AUD-04"],
+      "impl": "cli::cmd_decode"
+    },
+    {
+      "id": "F-CLI-04",
+      "name": "CLI import",
+      "layer": "cli",
+      "composes": ["F-DEV-04", "F-ARC-02", "F-ARC-03"],
+      "impl": "cli::cmd_import"
+    },
+    {
+      "id": "F-CLI-05",
+      "name": "CLI catalog",
+      "layer": "cli",
+      "composes": ["F-ARC-04", "F-ARC-06"],
+      "impl": "cli::cmd_catalog"
+    },
+    {
+      "id": "F-CLI-06",
+      "name": "CLI memo",
+      "layer": "cli",
+      "composes": ["F-ARC-05", "F-ARC-07"],
+      "impl": "cli::cmd_memo"
+    },
+    {
+      "id": "F-CLI-07",
+      "name": "CLI speech setup",
+      "layer": "cli",
+      "composes": ["F-SPH-01"],
+      "impl": "cli::cmd_speech_setup"
+    },
+    {
+      "id": "F-CLI-08",
+      "name": "CLI transcribe",
+      "layer": "cli",
+      "composes": ["F-ARC-01", "F-SPH-03"],
+      "impl": "cli::cmd_transcribe"
+    },
+    {
+      "id": "F-CLI-09",
+      "name": "CLI gui",
+      "layer": "cli",
+      "composes": ["F-GUI-01"],
+      "impl": "cli::run_gui"
+    },
+    {
+      "id": "F-GUI-01",
+      "name": "Open desktop app",
+      "layer": "gui",
+      "impl": "gui::run"
+    },
+    {
+      "id": "F-GUI-02",
+      "name": "Refresh",
+      "layer": "gui",
+      "composes": ["F-ARC-04", "F-DEV-01", "F-DEV-04"],
+      "impl": "gui::PlaudApp::refresh"
+    },
+    {
+      "id": "F-GUI-03",
+      "name": "Import selected or all",
+      "layer": "gui",
+      "composes": ["F-ARC-02"],
+      "impl": "gui::PlaudApp::import_ids"
+    },
+    {
+      "id": "F-GUI-04",
+      "name": "Play audio",
+      "layer": "gui",
+      "composes": ["F-ARC-08"],
+      "impl": "gui::PlaudApp::play_selected"
+    },
+    {
+      "id": "F-GUI-05",
+      "name": "Transcribe selected",
+      "layer": "gui",
+      "composes": ["F-SPH-03"],
+      "impl": "gui::PlaudApp::transcribe_selected"
+    },
+    {
+      "id": "F-GUI-06",
+      "name": "Edit and save memo",
+      "layer": "gui",
+      "composes": ["F-ARC-07"],
+      "impl": "gui::PlaudApp::save_memo"
+    },
+    {
+      "id": "F-GUI-07",
+      "name": "Search library",
+      "layer": "gui",
+      "composes": ["F-ARC-06"],
+      "impl": "gui::PlaudApp device_list/archive_list"
+    }
+  ],
+  "pipeline": [
+    "F-DEV-01",
+    "F-DEV-04",
+    "F-ARC-02",
+    "F-SPH-03",
+    "F-ARC-07"
+  ],
+  "gaps": [
+    "Import does not optionally transcribe",
+    "GUI transcription uses default speech options only",
+    "Speakers cannot be renamed to people",
+    "Catalog search ignores transcript files unless notes were filled",
+    "Playback uses xdg-open only",
+    "Speech setup is CLI-only",
+    "Existing memos are not refreshed from a transcript",
+    "USB discovery depends on firmware that still mounts the Note"
+  ]
+}

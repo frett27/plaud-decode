@@ -9,3 +9,5 @@
 .env.*
 *.pem
 *.key
+/speech/.venv
+/speech/models
