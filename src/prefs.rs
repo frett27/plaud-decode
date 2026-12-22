@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::Archive;
 use crate::error::Result;
+use crate::resume::ResumeConfig;
 
 /// User-chosen folders for local data, archives, and transcriptions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +22,9 @@ pub struct Preferences {
     /// When unset, transcripts stay next to each archived recording.
     #[serde(default)]
     pub transcripts_dir: Option<PathBuf>,
+    /// Resume writer: local Ollama, or any OpenAI-compatible API.
+    #[serde(default)]
+    pub resume: ResumeConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +40,7 @@ impl Default for Preferences {
             data_dir: Self::default_data_dir(),
             archive_dir: Self::default_archive_dir(),
             transcripts_dir: None,
+            resume: ResumeConfig::default(),
         }
     }
 }
@@ -152,6 +157,7 @@ impl Preferences {
                 self.transcripts_dir = None;
             }
         }
+        self.resume.normalize();
     }
 }
 
@@ -172,6 +178,12 @@ mod tests {
             data_dir: tmp.path().join("data"),
             archive_dir: tmp.path().join("archive"),
             transcripts_dir: Some(tmp.path().join("transcripts")),
+            resume: ResumeConfig {
+                provider: crate::resume::ResumeProvider::Openai,
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                api_key: Some("test-key".into()),
+            },
         };
         prefs.save_to(&path).unwrap();
         let loaded = Preferences::load_from(&path).unwrap();

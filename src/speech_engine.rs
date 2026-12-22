@@ -1,9 +1,6 @@
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use ct2rs::{ComputeType, Config, Device, Whisper, WhisperOptions};
 
@@ -80,18 +77,10 @@ pub fn transcribe_audio(
     transcript.normalize();
 
     if summarize && !transcript.text.trim().is_empty() {
-        let ollama_model =
-            std::env::var("PLAUD_OLLAMA_MODEL").unwrap_or_else(|_| "qwen3.5:4b".into());
-        let ollama_host =
-            std::env::var("PLAUD_OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
-        eprintln!("summarizing with ollama model {ollama_model}");
+        let resume = crate::resume::ResumeConfig::effective();
+        eprintln!("summarizing with {}", resume.label());
         transcript.summary = Some(
-            match summarize_with_ollama(
-                &transcript.text,
-                &transcript.language,
-                &ollama_model,
-                &ollama_host,
-            ) {
+            match crate::resume::summarize_transcript(&transcript.text, &transcript.language) {
                 Ok(summary) => summary,
                 Err(err) => {
                     eprintln!("summary failed ({err}); keeping the transcript and a short excerpt");
@@ -630,160 +619,6 @@ fn strip_timestamp_tokens(text: &str) -> String {
         cleaned.push(ch);
     }
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn summarize_with_ollama(
-    transcript: &str,
-    language: &str,
-    model: &str,
-    host: &str,
-) -> Result<String> {
-    let chunks = chunk_transcript(transcript, 6000);
-    let mut partials = Vec::new();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let prompt = format!(
-            "Write a concise resume of this voice recording. \
-             Use the same language as the transcript. \
-             Include the purpose, key points, decisions, and action items. \
-             If several speakers are present, mention who said what when it matters. \
-             Keep it under 180 words. Do not invent facts. \
-             Reply with the resume only.\n\n\
-             Language hint: {language}\n\
-             Part {} of {}\n\n\
-             {chunk}",
-            index + 1,
-            chunks.len()
-        );
-        let text = ollama_generate(&prompt, model, host)?;
-        if !text.is_empty() {
-            partials.push(text);
-        }
-    }
-    if partials.is_empty() {
-        return Err(Error::Message("ollama returned an empty summary".into()));
-    }
-    if partials.len() == 1 {
-        return Ok(partials.remove(0));
-    }
-    let joined = partials.join("\n\n");
-    let prompt = format!(
-        "Merge these partial resumes into one concise resume. \
-         Use the same language. Keep it under 180 words. \
-         Do not invent facts. Reply with the resume only.\n\n{joined}"
-    );
-    let merged = ollama_generate(&prompt, model, host)?;
-    Ok(if merged.is_empty() { joined } else { merged })
-}
-
-fn ollama_generate(prompt: &str, model: &str, host: &str) -> Result<String> {
-    let payload = serde_json::json!({
-        "model": model,
-        "prompt": prompt,
-        "stream": false,
-        "think": false,
-        "options": { "temperature": 0.2, "num_predict": 400 }
-    })
-    .to_string();
-    let body = http_post_json(host, "/api/generate", &payload)?;
-    let body: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|err| Error::Message(format!("ollama response was not JSON: {err}")))?;
-    let text = body
-        .get("response")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !text.is_empty() {
-        return Ok(text);
-    }
-    let thinking = body
-        .get("thinking")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim();
-    if thinking.is_empty() {
-        return Ok(String::new());
-    }
-    let useful: Vec<&str> = thinking
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.to_lowercase().starts_with("thinking"))
-        .collect();
-    Ok(useful
-        .into_iter()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
-fn http_post_json(host: &str, path: &str, payload: &str) -> Result<String> {
-    let trimmed = host.trim_end_matches('/');
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| Error::Message(format!("unsupported Ollama host {host}")))?;
-    let (authority, base_path) = without_scheme
-        .split_once('/')
-        .map(|(authority, rest)| (authority, format!("/{rest}")))
-        .unwrap_or((without_scheme, String::new()));
-    let (hostname, port) = authority
-        .rsplit_once(':')
-        .and_then(|(name, port)| port.parse::<u16>().ok().map(|port| (name, port)))
-        .unwrap_or((authority, 80));
-    let request_path = format!("{base_path}{path}");
-    let mut stream = TcpStream::connect((hostname, port))
-        .map_err(|err| Error::Message(format!("ollama request failed: {err}")))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(300)))
-        .map_err(|err| Error::Message(format!("ollama request failed: {err}")))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|err| Error::Message(format!("ollama request failed: {err}")))?;
-    let request = format!(
-        "POST {request_path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| Error::Message(format!("ollama request failed: {err}")))?;
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|err| Error::Message(format!("ollama request failed: {err}")))?;
-    let Some((_, body)) = response.split_once("\r\n\r\n") else {
-        return Err(Error::Message(
-            "ollama returned an empty HTTP response".into(),
-        ));
-    };
-    Ok(body.to_string())
-}
-
-fn chunk_transcript(transcript: &str, limit: usize) -> Vec<String> {
-    let text = transcript.trim();
-    if text.len() <= limit {
-        return vec![text.to_string()];
-    }
-    let mut chunks = Vec::new();
-    let mut current = Vec::new();
-    let mut size = 0;
-    for line in text.lines() {
-        let extra = line.len() + 1;
-        if !current.is_empty() && size + extra > limit {
-            chunks.push(current.join("\n"));
-            current = vec![line.to_string()];
-            size = extra;
-        } else {
-            current.push(line.to_string());
-            size += extra;
-        }
-    }
-    if !current.is_empty() {
-        chunks.push(current.join("\n"));
-    }
-    chunks
 }
 
 fn fallback_summary(transcript: &str) -> String {

@@ -50,9 +50,9 @@ If the laptop never shows a `PLAUD_NOTE` volume, check the firmware version in t
 | CLI `plaud` | Scan the device, list recordings, decode one file, import, clear archived files from the Note, transcribe, show timed sentences, search the catalog, edit memos, and serve the GUI debug MCP with `--mcp` |
 | Desktop GUI | Same workflow in a window: device library, archive, playback, transcription mastering, memo editor, and a Preferences menu for local folders |
 | Archive on disk | `source.asr`, `audio.ogg`, `transcript.json`, `transcript.md`, `meta.json`, `memo.md`, plus `catalog.json` |
-| Speech | Local Whisper transcription, word timestamps, multi-speaker clustering, and an Ollama resume |
+| Speech | Local Whisper transcription, word timestamps, multi-speaker clustering, and a resume from Ollama or any OpenAI-compatible API |
 
-Everything stays on your machine. The tools read the USB volume and write a folder you choose.
+Audio stays on your machine. The tools read the USB volume and write a folder you choose. A resume can use local Ollama, or send the transcript text to an API you configure.
 
 ## Requirements
 
@@ -60,7 +60,7 @@ Everything stays on your machine. The tools read the USB volume and write a fold
 - Rust 1.88 or later
 - Linux is the primary desktop target. Device discovery looks under `/run/media`, `/media`, `/mnt`, and `/Volumes`
 - GUI playback uses `ffplay` from FFmpeg so a sentence or word can play its original time frame; `mpv` or `vlc` also work
-- Speech transcription runs inside the Rust application. It needs `ffmpeg`, a local CTranslate2 Whisper model, and optionally a local [Ollama](https://ollama.com) model for resumes
+- Speech transcription runs inside the Rust application. It needs `ffmpeg` and a local CTranslate2 Whisper model. Resumes can use local [Ollama](https://ollama.com) or any OpenAI-compatible API
 
 On Debian or Ubuntu, the GUI build needs:
 
@@ -124,7 +124,16 @@ Then transcribe an archived recording:
 ./target/release/plaud transcribe --all --model large-v3-turbo
 ```
 
-Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, stores word and sentence timestamps, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and Ollama writes a short resume into the memo when a local model is available. The default summary model is `qwen3.5:4b`; override it with `PLAUD_OLLAMA_MODEL`.
+Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, stores word and sentence timestamps, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and the configured resume AI writes a short resume into the memo. The default is local Ollama with `qwen3.5:4b`. Switch to any OpenAI-compatible API in Preferences, or with:
+
+```bash
+plaud prefs set --resume-provider openai \
+  --resume-url https://api.openai.com/v1 \
+  --resume-model gpt-4o-mini
+export PLAUD_RESUME_API_KEY=...
+```
+
+The same OpenAI-compatible path works with OpenRouter, Groq, LM Studio, vLLM, and Ollama's `/v1` endpoint. `PLAUD_OLLAMA_HOST` and `PLAUD_OLLAMA_MODEL` still override the local Ollama defaults.
 
 Show the timed sentences later with:
 
@@ -183,6 +192,7 @@ plaud transcribe 1795635608
 plaud transcript 1795635608
 plaud prefs
 plaud prefs set --archive ~/Documents/PlaudArchive --data-dir ~/.local/share/plaud-decode
+plaud prefs set --resume-provider openai --resume-url https://api.openai.com/v1 --resume-model gpt-4o-mini
 plaud --mcp
 plaud memo 1795635608 \
   --title "Short call" \
@@ -205,7 +215,7 @@ plaud memo 1795635608 \
 
 Memo status is one of `inbox`, `reviewed`, `archived`.
 
-`prefs` prints the folders currently in use. `prefs set` saves the local data, archive, and transcriptions locations. Preferences live in `~/.config/plaud-decode/preferences.json`.
+`prefs` prints the folders and resume endpoint currently in use. `prefs set` saves the local data, archive, transcriptions, and resume API settings. Preferences live in `~/.config/plaud-decode/preferences.json`. Prefer `PLAUD_RESUME_API_KEY` over storing a key on disk.
 
 ## Desktop app
 
@@ -220,20 +230,21 @@ cargo run -- gui
 The window is split into three panes:
 
 1. **Library** — *On device* lists USB recordings; *Archive* lists imported memos. Search filters title, tag, and id.
-2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Remove from device** deletes that archived file from the Note. **Play** starts the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the local summary. After transcription, **Transcript mastering** lists each sentence with its original time frame. Play a sentence or a word to hear that clip, edit the speaker or text, then **Save transcript** or **Consolidate into memo**.
+2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Remove from device** deletes that archived file from the Note. **Play** starts the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the configured resume AI. After transcription, **Transcript mastering** lists each sentence with its original time frame. Play a sentence or a word to hear that clip, edit the speaker or text, then **Save transcript** or **Consolidate into memo**.
 3. **Personal memo** — title, project, tags, people, status, summary, and notes. **Save memo** writes `meta.json`, `memo.md`, and `catalog.json`. **Consolidate into memo** copies the cleaned dialogue into notes and marks an inbox item as reviewed.
 
 ![Archive memo editor](docs/images/gui-memo.png)
 
 **Import all** walks every recording currently on the device. **Clear archived** deletes imported notes and calls from the Note after a confirmation, so the recorder can take new recordings. Unarchived items stay on the device. Refresh reloads the volume and the catalog. Import and clear run in the background so the window stays responsive.
 
-**File → Preferences** (or the **Preferences** button) sets three folders:
+**File → Preferences** (or the **Preferences** button) sets folders and the resume AI:
 
 - **Local data** — speech models and other application files
 - **Archives** — imported recordings, decoded audio, memos, and `catalog.json`
 - **Transcriptions** — `transcript.json` and `transcript.md`, either next to each recording or in a folder of their own
+- **Resume AI** — local Ollama, or any OpenAI-compatible API URL, model, and optional key
 
-Saved paths apply to later CLI commands as well. Existing files stay where they are; new imports and transcripts use the folders you choose.
+Saved paths and resume settings apply to later CLI commands as well. Existing files stay where they are; new imports and transcripts use the folders you choose.
 
 ## Archive layout
 
@@ -276,7 +287,7 @@ plaud --mcp
 cargo run -- --mcp
 ```
 
-The same server is also available as `plaud-mcp` for older configs. Cursor can load it from `.cursor/mcp.json` with command `plaud` and args `["--mcp"]`. Useful tools: `gui_launch`, `gui_view`, `gui_inspect`, `gui_fps`, `gui_timings`, `gui_overlay`.
+The same server is also available as `plaud-mcp` for older configs. Cursor loads it from `.cursor/mcp.json` after `cargo build`. Useful tools: `gui_launch`, `gui_view`, `gui_inspect`, `gui_fps`, `gui_timings`, `gui_overlay`. GUI test steps live in [`.cursor/skills/test-plaud-gui/SKILL.md`](.cursor/skills/test-plaud-gui/SKILL.md).
 
 ## Specs
 
@@ -315,6 +326,7 @@ This project does not:
 - talk to Plaud cloud APIs
 - upload or sync recordings
 - send audio to a cloud speech API; transcription stays local
+- require one specific resume vendor; any OpenAI-compatible API can write the resume
 - restore USB access on firmware that Plaud has closed
 
 Use it on recordings you own or are allowed to process. Product specs, firmware policy, and app features can change; the [Plaud website](https://www.plaud.ai/) and [help center](https://support.plaud.ai/) are the source of truth for the device.

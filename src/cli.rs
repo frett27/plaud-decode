@@ -11,7 +11,7 @@ use plaud_decode::speech::{
     format_timestamp, load_archived_transcript, setup_speech, transcribe_archived,
     TranscribeOptions,
 };
-use plaud_decode::{Archive, Memo, Preferences};
+use plaud_decode::{Archive, Memo, Preferences, ResumeProvider};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -118,7 +118,7 @@ pub enum Command {
         /// Skip speaker clustering
         #[arg(long)]
         no_diarize: bool,
-        /// Skip the Ollama resume
+        /// Skip the resume
         #[arg(long)]
         no_summary: bool,
         /// Spoken language hint, for example en or fr
@@ -139,9 +139,9 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum PrefsCommand {
-    /// Print the folders currently in use
+    /// Print the folders and resume endpoint currently in use
     Show,
-    /// Save preferred folders
+    /// Save preferred folders and resume API settings
     Set {
         /// Local data directory for speech tools
         #[arg(long)]
@@ -155,6 +155,21 @@ pub enum PrefsCommand {
         /// Store transcripts next to each archived recording
         #[arg(long)]
         transcripts_with_archive: bool,
+        /// Resume provider: ollama or openai
+        #[arg(long)]
+        resume_provider: Option<String>,
+        /// Resume API base URL
+        #[arg(long)]
+        resume_url: Option<String>,
+        /// Resume model name
+        #[arg(long)]
+        resume_model: Option<String>,
+        /// Resume API key. Prefer PLAUD_RESUME_API_KEY for secrets.
+        #[arg(long)]
+        resume_api_key: Option<String>,
+        /// Clear a saved resume API key
+        #[arg(long)]
+        clear_resume_api_key: bool,
     },
 }
 
@@ -312,6 +327,8 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             println!("speech         {}", prefs.speech_home().display());
             println!("archive        {}", prefs.archive_dir.display());
             println!("transcriptions {}", prefs.transcripts_label());
+            println!("resume         {}", prefs.resume.label());
+            println!("resume key     {}", prefs.resume.api_key_label());
             Ok(())
         }
         PrefsCommand::Set {
@@ -319,18 +336,31 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             archive,
             transcripts,
             transcripts_with_archive,
+            resume_provider,
+            resume_url,
+            resume_model,
+            resume_api_key,
+            clear_resume_api_key,
         } => {
             if data_dir.is_none()
                 && archive.is_none()
                 && transcripts.is_none()
                 && !transcripts_with_archive
+                && resume_provider.is_none()
+                && resume_url.is_none()
+                && resume_model.is_none()
+                && resume_api_key.is_none()
+                && !clear_resume_api_key
             {
                 anyhow::bail!(
-                    "pass --data-dir, --archive, --transcripts, or --transcripts-with-archive"
+                    "pass a folder flag or a resume flag such as --resume-provider, --resume-url, --resume-model, or --resume-api-key"
                 );
             }
             if transcripts.is_some() && transcripts_with_archive {
                 anyhow::bail!("pass either --transcripts or --transcripts-with-archive");
+            }
+            if resume_api_key.is_some() && clear_resume_api_key {
+                anyhow::bail!("pass either --resume-api-key or --clear-resume-api-key");
             }
             let mut prefs = Preferences::load();
             if let Some(path) = data_dir {
@@ -344,11 +374,34 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             } else if let Some(path) = transcripts {
                 prefs.transcripts_dir = Some(path);
             }
+            if let Some(provider) = resume_provider {
+                let provider = ResumeProvider::parse(&provider)?;
+                if prefs.resume.base_url == prefs.resume.provider.default_url() {
+                    prefs.resume.base_url = provider.default_url().into();
+                }
+                if prefs.resume.model == prefs.resume.provider.default_model() {
+                    prefs.resume.model = provider.default_model().into();
+                }
+                prefs.resume.provider = provider;
+            }
+            if let Some(url) = resume_url {
+                prefs.resume.base_url = url;
+            }
+            if let Some(model) = resume_model {
+                prefs.resume.model = model;
+            }
+            if clear_resume_api_key {
+                prefs.resume.api_key = None;
+            } else if let Some(key) = resume_api_key {
+                prefs.resume.api_key = Some(key);
+            }
             prefs.save()?;
             println!("saved {}", Preferences::config_path().display());
             println!("data           {}", prefs.data_dir.display());
             println!("archive        {}", prefs.archive_dir.display());
             println!("transcriptions {}", prefs.transcripts_label());
+            println!("resume         {}", prefs.resume.label());
+            println!("resume key     {}", prefs.resume.api_key_label());
             Ok(())
         }
     }

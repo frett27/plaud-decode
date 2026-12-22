@@ -12,7 +12,7 @@ This document is the consolidated function model. Implementation names are given
 
 - Plaud Note USB volume, when firmware still exposes mass storage
 - Local filesystem archive
-- `ffmpeg`, in-process Whisper transcription, optional local Ollama
+- `ffmpeg`, in-process Whisper transcription, optional resume API (local Ollama or any OpenAI-compatible endpoint)
 - Desktop audio player through `ffplay`, `mpv`, `vlc`, or `xdg-open`
 
 **Out of scope:** Plaud cloud, Bluetooth/Wi-Fi transfer, `PLAUD.AI` decryption, firmware V2.1+ USB restore.
@@ -260,9 +260,10 @@ Each function lists: purpose, inputs, outputs, rules, and implementation.
 - **Impl:** `speech_engine::diarize_words`
 
 #### F-SPH-07 Write resume
-- **Purpose:** ask local Ollama for a short resume in the transcript language.
-- **Inputs:** transcript text, `PLAUD_OLLAMA_MODEL` default `qwen3.5:4b`.
-- **Impl:** `speech_engine::summarize_with_ollama`
+- **Purpose:** ask the configured resume API for a short resume in the transcript language.
+- **Inputs:** transcript text, `ResumeConfig` (`provider`, `base_url`, `model`, optional `api_key`).
+- **Rules:** default provider is local Ollama `qwen3.5:4b`; `openai` uses Chat Completions so any compatible server can be plugged in; environment overrides are `PLAUD_RESUME_*`, plus legacy `PLAUD_OLLAMA_HOST` / `PLAUD_OLLAMA_MODEL`.
+- **Impl:** `resume::summarize_transcript`
 
 #### F-SPH-08 Apply transcript to memo
 - **Purpose:** copy speech results into empty memo fields only.
@@ -347,9 +348,9 @@ Global inputs: `--archive`, `--data-dir`, `--transcripts`, `--device`, `--mcp`. 
 - **Composes:** F-AUD-05
 
 #### F-GUI-10 Preferences
-- **Purpose:** show and save folders for local data, archives, and transcriptions.
+- **Purpose:** show and save folders for local data, archives, and transcriptions, plus the resume API.
 - **Composes:** F-PREF-01, F-PREF-02, F-ARC-01
-- **Rule:** existing files stay in their current folders; later imports and transcripts use the saved paths.
+- **Rule:** existing files stay in their current folders; later imports and transcripts use the saved paths. Resume can use Ollama or any OpenAI-compatible API.
 
 #### F-GUI-11 Clear archived recordings from device
 - **Purpose:** delete imported notes and calls from the USB volume so the Note can record again.
@@ -359,12 +360,12 @@ Global inputs: `--archive`, `--data-dir`, `--transcripts`, `--device`, `--mcp`. 
 ### 3.7 Preferences
 
 #### F-PREF-01 Load preferences
-- **Purpose:** read saved folders, or fall back to defaults.
-- **Outputs:** `Preferences` (`data_dir`, `archive_dir`, optional `transcripts_dir`).
+- **Purpose:** read saved folders and resume API settings, or fall back to defaults.
+- **Outputs:** `Preferences` (`data_dir`, `archive_dir`, optional `transcripts_dir`, `resume`).
 - **Impl:** `Preferences::load`, `Preferences::effective`
 
 #### F-PREF-02 Save preferences
-- **Purpose:** persist the chosen folders.
+- **Purpose:** persist the chosen folders and resume API settings.
 - **Impl:** `Preferences::save`
 
 ## 4. Composition
@@ -404,7 +405,7 @@ F-AUD-03 -> F-AUD-04
 1. USB `.ASR` dumps are the only accepted device audio. `PLAUD.AI` files are left untouched.
 2. Import is idempotent by id and by SHA-256.
 3. Archive writes stay under the chosen archive root, except transcripts when a separate transcriptions folder is configured. Speech tools stay under the chosen local data folder.
-4. Speech is local. Setup vendors models already on disk; transcription does not upload audio.
+4. Transcription is local. Setup vendors models already on disk; transcription does not upload audio. A resume may send transcript text to the API configured in Preferences.
 5. Automatic transcript application never overwrites a non-empty summary, notes, or people list. Explicit consolidation writes the cleaned dialogue into notes.
 6. Re-running transcribe without `--force` reuses `transcript.json` and does not refresh the memo.
 7. GUI long work runs off the UI thread; the window stays busy until import, transcription, or device clear finishes.
@@ -425,6 +426,7 @@ F-AUD-03 -> F-AUD-04
 | Transcribe | `transcribe` | Transcribe / Transcribe & resume | `transcribe_archived` |
 | Timed transcript | `transcript` | Transcript mastering | `load_archived_transcript`, `save_transcript` |
 | Preferences | `prefs`, `prefs set` | File → Preferences | `Preferences::load`, `Preferences::save` |
+| Resume API | `prefs set --resume-provider` | Preferences → Resume AI | `resume::summarize_transcript` |
 
 ## 7. Modeling gaps
 

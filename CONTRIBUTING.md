@@ -27,6 +27,8 @@ cargo run -- transcript --help
 cargo run -- --mcp
 ```
 
+GUI checks use the embedded MCP. See [`.cursor/skills/test-plaud-gui/SKILL.md`](.cursor/skills/test-plaud-gui/SKILL.md).
+
 CLI-only build:
 
 ```bash

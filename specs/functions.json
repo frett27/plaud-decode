@@ -9,7 +9,9 @@
     "transcripts": "with each archived recording",
     "preferences": "~/.config/plaud-decode/preferences.json",
     "whisper_model": "small",
-    "ollama_model": "qwen3.5:4b"
+    "ollama_model": "qwen3.5:4b",
+    "resume_provider": "ollama",
+    "resume_url": "http://127.0.0.1:11434"
   },
   "entities": [
     "DeviceInfo",
@@ -205,7 +207,7 @@
       "id": "F-PREF-02",
       "name": "Save preferences",
       "layer": "prefs",
-      "inputs": ["data_dir", "archive_dir", "transcripts_dir"],
+      "inputs": ["data_dir", "archive_dir", "transcripts_dir", "resume"],
       "outputs": ["preferences.json"],
       "impl": "Preferences::save"
     },
@@ -262,9 +264,9 @@
       "id": "F-SPH-07",
       "name": "Write resume",
       "layer": "speech",
-      "inputs": ["transcript text", "ollama model"],
+      "inputs": ["transcript text", "ResumeConfig"],
       "outputs": ["summary"],
-      "impl": "speech_engine::summarize_with_ollama"
+      "impl": "resume::summarize_transcript"
     },
     {
       "id": "F-SPH-08",

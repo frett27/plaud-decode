@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod ogg;
 pub mod playback;
 pub mod prefs;
+pub mod resume;
 pub mod speech;
 mod speech_engine;
 
@@ -21,6 +22,7 @@ pub use device::{
 pub use error::{Error, Result};
 pub use playback::ClipPlayer;
 pub use prefs::Preferences;
+pub use resume::{ResumeConfig, ResumeProvider};
 pub use speech::{
     load_archived_transcript, save_transcript, setup_speech, transcribe_archived,
     TranscribeOptions, Transcript, TranscriptSegment, TranscriptWord,

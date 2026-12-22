@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "plaud-decode-gui": {
+      "command": "./target/debug/plaud",
+      "args": ["--mcp"]
+    }
+  }
+}

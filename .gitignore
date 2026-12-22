@@ -10,5 +10,7 @@
 *.pem
 *.key
 /speech/.venv
+__pycache__/
+*.py[cod]
 /speech/models/*
 !/speech/models/README.md

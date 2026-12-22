@@ -40,6 +40,7 @@ eframe = { version = "0.38", optional = true }
 egui = { version = "0.38", optional = true }
 rfd = { version = "0.15", optional = true }
 png = { version = "0.17", optional = true }
+ureq = { version = "3.6.0", features = ["json"] }
 
 [[bin]]
 name = "plaud-mcp"

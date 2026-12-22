@@ -14,7 +14,7 @@ use plaud_decode::speech::{
 };
 use plaud_decode::{
     Archive, ArchivedRecording, ClipPlayer, DeviceClearReport, DeviceInfo, DeviceRecording, Memo,
-    MemoStatus, Preferences, RecordingKind, Transcript,
+    MemoStatus, Preferences, RecordingKind, ResumeConfig, ResumeProvider, Transcript,
 };
 
 pub fn run(device_path: Option<PathBuf>) -> Result<()> {
@@ -69,6 +69,10 @@ struct PrefsDraft {
     archive_dir: String,
     transcripts_with_archive: bool,
     transcripts_dir: String,
+    resume_provider: ResumeProvider,
+    resume_url: String,
+    resume_model: String,
+    resume_api_key: String,
 }
 
 impl PrefsDraft {
@@ -82,6 +86,10 @@ impl PrefsDraft {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| prefs.archive_dir.join("transcripts").display().to_string()),
+            resume_provider: prefs.resume.provider,
+            resume_url: prefs.resume.base_url.clone(),
+            resume_model: prefs.resume.model.clone(),
+            resume_api_key: prefs.resume.api_key.clone().unwrap_or_default(),
         }
     }
 }
@@ -770,6 +778,19 @@ impl PlaudApp {
             data_dir,
             archive_dir,
             transcripts_dir,
+            resume: ResumeConfig {
+                provider: self.prefs_draft.resume_provider,
+                base_url: self.prefs_draft.resume_url.clone(),
+                model: self.prefs_draft.resume_model.clone(),
+                api_key: {
+                    let key = self.prefs_draft.resume_api_key.trim();
+                    if key.is_empty() {
+                        None
+                    } else {
+                        Some(key.to_string())
+                    }
+                },
+            },
         };
         if let Err(err) = prefs.save() {
             self.status = format!("could not save preferences: {err}");
@@ -838,6 +859,69 @@ impl PlaudApp {
                         &mut self.prefs_draft.transcripts_dir,
                     );
                 });
+                ui.add_space(12.0);
+                ui.label(RichText::new("Resume AI").strong());
+                ui.label("Transcription stays local. The resume can use local Ollama or any OpenAI-compatible API.");
+                ui.horizontal(|ui| {
+                    ui.label("Provider");
+                    let previous = self.prefs_draft.resume_provider;
+                    egui::ComboBox::from_id_salt("resume-provider")
+                        .selected_text(match self.prefs_draft.resume_provider {
+                            ResumeProvider::Ollama => "Ollama (local)",
+                            ResumeProvider::Openai => "OpenAI-compatible API",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.prefs_draft.resume_provider,
+                                ResumeProvider::Ollama,
+                                "Ollama (local)",
+                            );
+                            ui.selectable_value(
+                                &mut self.prefs_draft.resume_provider,
+                                ResumeProvider::Openai,
+                                "OpenAI-compatible API",
+                            );
+                        });
+                    if self.prefs_draft.resume_provider != previous {
+                        if self.prefs_draft.resume_url.trim() == previous.default_url()
+                            || self.prefs_draft.resume_url.trim().is_empty()
+                        {
+                            self.prefs_draft.resume_url =
+                                self.prefs_draft.resume_provider.default_url().into();
+                        }
+                        if self.prefs_draft.resume_model.trim() == previous.default_model()
+                            || self.prefs_draft.resume_model.trim().is_empty()
+                        {
+                            self.prefs_draft.resume_model =
+                                self.prefs_draft.resume_provider.default_model().into();
+                        }
+                    }
+                });
+                ui.label("API base URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs_draft.resume_url)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(self.prefs_draft.resume_provider.default_url()),
+                );
+                ui.label("Model");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs_draft.resume_model)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(self.prefs_draft.resume_provider.default_model()),
+                );
+                ui.label("API key");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs_draft.resume_api_key)
+                        .desired_width(f32::INFINITY)
+                        .password(true)
+                        .hint_text("optional for local servers"),
+                );
+                ui.label(
+                    RichText::new(
+                        "Examples: https://api.openai.com/v1, https://openrouter.ai/api/v1, http://127.0.0.1:1234/v1. PLAUD_RESUME_API_KEY overrides the saved key.",
+                    )
+                    .weak(),
+                );
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
