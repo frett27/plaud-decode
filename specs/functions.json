@@ -21,9 +21,12 @@
     "Catalog",
     "ArchivedRecording",
     "Memo",
+    "SearchIndex",
     "Transcript",
     "TranscriptSegment",
     "TranscriptWord",
+    "Timeline",
+    "TimelineMarker",
     "Preferences"
   ],
   "functions": [
@@ -161,7 +164,7 @@
       "layer": "archive",
       "inputs": ["query"],
       "outputs": ["ArchivedRecording[]"],
-      "impl": "ArchivedRecording::matches_query"
+      "impl": "Archive::search_index"
     },
     {
       "id": "F-ARC-07",
@@ -196,6 +199,22 @@
       "impl": "Archive::remove_archived_from_device"
     },
     {
+      "id": "F-ARC-10",
+      "name": "Load or save timeline",
+      "layer": "archive",
+      "inputs": ["archive id", "Timeline"],
+      "outputs": ["timeline.json", "memo.md"],
+      "impl": "timeline::save_timeline"
+    },
+    {
+      "id": "F-ARC-11",
+      "name": "Index archive for search",
+      "layer": "archive",
+      "inputs": ["Archive"],
+      "outputs": ["archive.sqlite"],
+      "impl": "SearchIndex::rebuild"
+    },
+    {
       "id": "F-PREF-01",
       "name": "Load preferences",
       "layer": "prefs",
@@ -207,7 +226,7 @@
       "id": "F-PREF-02",
       "name": "Save preferences",
       "layer": "prefs",
-      "inputs": ["data_dir", "archive_dir", "transcripts_dir", "resume"],
+      "inputs": ["data_dir", "archive_dir", "transcripts_dir", "resume", "language"],
       "outputs": ["preferences.json"],
       "impl": "Preferences::save"
     },
@@ -267,6 +286,14 @@
       "inputs": ["transcript text", "ResumeConfig"],
       "outputs": ["summary"],
       "impl": "resume::summarize_transcript"
+    },
+    {
+      "id": "F-SPH-12",
+      "name": "Synthesize memo fields",
+      "layer": "speech",
+      "inputs": ["transcript text", "Memo", "ResumeConfig"],
+      "outputs": ["MemoSynthesis"],
+      "impl": "resume::synthesize_conversation"
     },
     {
       "id": "F-SPH-08",
@@ -393,10 +420,21 @@
       "impl": "mcp::run_stdio"
     },
     {
+      "id": "F-CLI-14",
+      "name": "CLI timeline",
+      "layer": "cli",
+      "composes": ["F-ARC-05", "F-ARC-10"],
+      "impl": "cli::cmd_timeline"
+    },
+    {
       "id": "F-GUI-01",
       "name": "Open desktop app",
       "layer": "gui",
-      "impl": "gui::run"
+      "impl": "gui::run",
+      "rules": [
+        "recording pane tabs: Processed, Collected",
+        "memo pane tabs: Memo, Synthesis"
+      ]
     },
     {
       "id": "F-GUI-02",
@@ -467,6 +505,18 @@
       "layer": "gui",
       "composes": ["F-ARC-09"],
       "impl": "gui::PlaudApp::clear_confirmed"
+    },
+    {
+      "id": "F-GUI-12",
+      "name": "Timeline view",
+      "layer": "gui",
+      "composes": ["F-ARC-04", "F-ARC-06", "F-ARC-10", "F-SPH-09", "F-AUD-05"],
+      "impl": "gui::PlaudApp::history_calendar",
+      "rules": [
+        "History tab is a calendar of discussions",
+        "day view shows clock time, notes, topics, and time distance",
+        "a topic can be followed as a linear timeline across dates"
+      ]
     }
   ],
   "pipeline": [
@@ -480,7 +530,6 @@
   "gaps": [
     "Import does not optionally transcribe",
     "GUI transcription uses default speech options only",
-    "Catalog search ignores transcript files unless notes were filled",
     "Speech setup is CLI-only",
     "USB discovery depends on firmware that still mounts the Note",
     "Older transcripts interpolate word timings until they are transcribed again"

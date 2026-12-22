@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::Archive;
 use crate::error::Result;
+use crate::i18n::Language;
 use crate::resume::ResumeConfig;
 
 /// User-chosen folders for local data, archives, and transcriptions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     /// Speech models and other local application data.
     #[serde(default = "Preferences::default_data_dir")]
@@ -25,6 +26,9 @@ pub struct Preferences {
     /// Resume writer: local Ollama, or any OpenAI-compatible API.
     #[serde(default)]
     pub resume: ResumeConfig,
+    /// Desktop interface language. `system` follows the computer locale.
+    #[serde(default)]
+    pub language: Language,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,6 +45,7 @@ impl Default for Preferences {
             archive_dir: Self::default_archive_dir(),
             transcripts_dir: None,
             resume: ResumeConfig::default(),
+            language: Language::System,
         }
     }
 }
@@ -145,6 +150,10 @@ impl Preferences {
         }
     }
 
+    pub fn apply_language(&self) {
+        crate::i18n::apply(self.language);
+    }
+
     fn normalize(&mut self) {
         if self.data_dir.as_os_str().is_empty() {
             self.data_dir = Self::default_data_dir();
@@ -178,11 +187,13 @@ mod tests {
             data_dir: tmp.path().join("data"),
             archive_dir: tmp.path().join("archive"),
             transcripts_dir: Some(tmp.path().join("transcripts")),
+            language: Language::Fr,
             resume: ResumeConfig {
                 provider: crate::resume::ResumeProvider::Openai,
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4o-mini".into(),
                 api_key: Some("test-key".into()),
+                ..ResumeConfig::default()
             },
         };
         prefs.save_to(&path).unwrap();
@@ -197,5 +208,22 @@ mod tests {
         let loaded = Preferences::load_from(&tmp.path().join("missing.json")).unwrap();
         assert_eq!(loaded.transcripts_dir, None);
         assert_eq!(loaded.archive_dir, Preferences::default_archive_dir());
+        assert_eq!(loaded.language, Language::System);
+    }
+
+    #[test]
+    fn missing_language_defaults_to_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("preferences.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "data_dir": "/tmp/data",
+              "archive_dir": "/tmp/archive"
+            }"#,
+        )
+        .unwrap();
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert_eq!(loaded.language, Language::System);
     }
 }

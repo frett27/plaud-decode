@@ -18,6 +18,12 @@ Use the embedded GUI debug MCP. Do not treat a single screenshot as a full test.
 | `gui_fps` | Recent FPS samples |
 | `gui_timings` | Frame interval, UI paint time, p95, slow frames |
 | `gui_overlay` | Show or hide the on-screen FPS overlay |
+| `archive_list` | List archived conversations from `archive.sqlite` |
+| `archive_search` | Search the archive with FTS5 and TF-IDF |
+| `archive_get` | Retrieve one archived conversation and memo |
+| `archive_get_notes` | Retrieve notes, summary, topic, project, and tags |
+| `archive_get_transcript` | Retrieve transcript text and sentences |
+| `archive_reindex` | Rebuild the archive SQLite index |
 
 MCP cannot click, type, open menus, or confirm dialogs. After a code change, inspect state and screenshots. If a flow needs a click, say that click-through was not automated.
 
@@ -54,7 +60,7 @@ If the MCP namespace is missing, talk to the GUI debug socket instead of inventi
 2. Confirm MCP tools are listed. If not, use the debug socket.
 3. Call `gui_launch`, then `gui_inspect`.
 4. Call `gui_view` and read the screenshot.
-5. Check the surfaces touched by the change: device list, archive, recording, memo, transcript, Preferences, confirmation dialogs.
+5. Check the surfaces touched by the change: device list, archive, timeline, recording, memo, transcript, Preferences, confirmation dialogs. Archive MCP tools can run without launching the GUI.
 6. If the change can affect performance, call `gui_fps` and `gui_timings`. Use `gui_overlay` only when timings need to be visible.
 7. Compare `gui_inspect` with the screenshot: `tab`, `busy`, `status`, `device_online`, `device_recordings`, `catalog_len`, `prefs_open`, `window`.
 8. Stop a GUI that this session launched, unless the user asked to keep it open.
@@ -71,8 +77,9 @@ If the MCP namespace is missing, talk to the GUI debug socket instead of inventi
 
 - Do not run **Clear archived**, **Remove from device**, or `plaud clear --yes` unless the user asked to delete device files.
 - Keep serial numbers, transcripts, and memo text out of reports. Describe the UI; do not quote private recording content.
+- Do not launch the GUI against the personal archive. Use a fixture or temporary `--archive` path.
 - A stale socket can refuse connections. Relaunch with `gui_launch` after a failed inspect.
 
 ## Inspect fields
 
-`status`, `busy`, `tab` (`device` or `archive`), `query`, `selected_device`, `selected_archive`, `device_online`, `device_model`, `device_firmware`, `device_recordings`, `catalog_len`, `prefs_open`, `overlay`, `window`, `pixels_per_point`.
+`status`, `busy`, `tab` (`device`, `archive`, or `timeline`), `query`, `selected_device`, `selected_archive`, `device_online`, `device_model`, `device_firmware`, `device_recordings`, `catalog_len`, `timeline_marks`, `prefs_open`, `language`, `overlay`, `window`, `pixels_per_point`.

@@ -12,6 +12,8 @@ use crate::ogg::write_ogg_opus;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memo {
     pub title: String,
+    #[serde(default)]
+    pub topic: String,
     pub tags: Vec<String>,
     pub people: Vec<String>,
     pub project: String,
@@ -24,6 +26,7 @@ impl Memo {
     pub fn from_recording(recording: &DeviceRecording) -> Self {
         Self {
             title: recording.default_title(),
+            topic: String::new(),
             tags: vec![recording.kind.as_str().to_string()],
             people: Vec::new(),
             project: String::new(),
@@ -91,6 +94,7 @@ impl ArchivedRecording {
         let haystacks = [
             self.id.as_str(),
             self.memo.title.as_str(),
+            self.memo.topic.as_str(),
             self.memo.project.as_str(),
             self.memo.summary.as_str(),
             self.memo.notes.as_str(),
@@ -153,6 +157,7 @@ impl Archive {
         if !archive.catalog_path().exists() {
             archive.save_catalog(&Catalog::default())?;
         }
+        let _ = archive.ensure_index();
         Ok(archive)
     }
 
@@ -168,6 +173,10 @@ impl Archive {
 
     pub fn catalog_path(&self) -> PathBuf {
         self.root.join("catalog.json")
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("archive.sqlite")
     }
 
     pub fn recordings_dir(&self) -> PathBuf {
@@ -250,11 +259,12 @@ impl Archive {
         };
 
         write_meta(&dir, &archived)?;
-        write_memo_markdown(&dir, &archived)?;
+        write_memo_markdown(&dir, &archived, None)?;
 
         catalog.recordings.push(archived.clone());
         self.save_catalog(&catalog)?;
         self.write_device_snapshot(device)?;
+        let _ = self.index_recording(&archived);
         Ok(archived)
     }
 
@@ -281,9 +291,21 @@ impl Archive {
         let snapshot = archived.clone();
         let dir = self.root.join(&snapshot.relative_dir);
         write_meta(&dir, &snapshot)?;
-        write_memo_markdown(&dir, &snapshot)?;
+        write_memo_markdown(&dir, &snapshot, None)?;
         self.save_catalog(&catalog)?;
+        let _ = self.index_recording(&snapshot);
         Ok(snapshot)
+    }
+
+    pub fn timeline_path(&self, archived: &ArchivedRecording) -> PathBuf {
+        self.recording_dir_for(archived).join("timeline.json")
+    }
+
+    pub fn rewrite_memo_files(&self, archived: &ArchivedRecording) -> Result<()> {
+        let dir = self.recording_dir_for(archived);
+        write_meta(&dir, archived)?;
+        write_memo_markdown(&dir, archived, None)?;
+        Ok(())
     }
 
     pub fn audio_path(&self, archived: &ArchivedRecording) -> PathBuf {
@@ -386,6 +408,29 @@ impl Archive {
         fs::write(path, serde_json::to_string_pretty(device)?)?;
         Ok(())
     }
+
+    pub fn ensure_index(&self) -> Result<crate::index::SearchIndex> {
+        let index = crate::index::SearchIndex::open(&self.root)?;
+        let catalog = self.load_catalog()?;
+        let listed = index.list().unwrap_or_default();
+        if listed.len() != catalog.recordings.len() || !self.index_path().exists() {
+            index.rebuild(self)?;
+        }
+        Ok(index)
+    }
+
+    pub fn rebuild_index(&self) -> Result<usize> {
+        crate::index::SearchIndex::open(&self.root)?.rebuild(self)
+    }
+
+    pub fn index_recording(&self, recording: &ArchivedRecording) -> Result<()> {
+        crate::index::SearchIndex::open(&self.root)?.upsert(self, recording)
+    }
+
+    pub fn search_index(&self, query: &str, limit: usize) -> Result<Vec<crate::index::SearchHit>> {
+        let index = self.ensure_index()?;
+        index.search(query, limit)
+    }
 }
 
 fn relative_dir(recording: &DeviceRecording) -> String {
@@ -407,9 +452,22 @@ fn write_meta(dir: &Path, archived: &ArchivedRecording) -> Result<()> {
     Ok(())
 }
 
-fn write_memo_markdown(dir: &Path, archived: &ArchivedRecording) -> Result<()> {
+fn write_memo_markdown(
+    dir: &Path,
+    archived: &ArchivedRecording,
+    timeline: Option<&crate::timeline::Timeline>,
+) -> Result<()> {
     let tags = archived.memo.tags.join(", ");
     let people = archived.memo.people.join(", ");
+    let loaded;
+    let timeline = if let Some(timeline) = timeline {
+        timeline
+    } else {
+        loaded =
+            crate::timeline::load_timeline_file(&dir.join("timeline.json")).unwrap_or_default();
+        &loaded
+    };
+    let timeline_section = crate::timeline::timeline_markdown(timeline);
     let body = format!(
         "---\n\
 id: {id}\n\
@@ -418,24 +476,28 @@ started_at: {started}\n\
 duration_secs: {duration:.2}\n\
 status: {status}\n\
 title: {title}\n\
+topic: {topic}\n\
 project: {project}\n\
 tags: [{tags}]\n\
 people: [{people}]\n\
 ---\n\n\
 # {title}\n\n\
 {summary}\n\n\
-{notes}\n",
+{notes}\n\n\
+{timeline_section}",
         id = archived.id,
         kind = archived.kind,
         started = archived.started_at.to_rfc3339(),
         duration = archived.duration_secs,
         status = archived.memo.status,
         title = archived.memo.title,
+        topic = archived.memo.topic,
         project = archived.memo.project,
         tags = tags,
         people = people,
         summary = archived.memo.summary,
         notes = archived.memo.notes,
+        timeline_section = timeline_section,
     );
     fs::write(dir.join("memo.md"), body)?;
     Ok(())
@@ -543,6 +605,7 @@ mod tests {
             archived_at: chrono::Utc::now(),
             memo: Memo {
                 title: "Note".into(),
+                topic: String::new(),
                 tags: Vec::new(),
                 people: Vec::new(),
                 project: String::new(),

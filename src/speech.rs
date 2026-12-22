@@ -330,6 +330,7 @@ pub fn save_transcript(
         &archived,
         &transcript,
     )?;
+    let _ = archive.index_recording(&archived);
     Ok((archived, transcript))
 }
 
@@ -371,6 +372,20 @@ fn apply_transcript_to_memo(
     if (force || memo.summary.trim().is_empty()) && transcript.summary.is_some() {
         if let Some(summary) = &transcript.summary {
             memo.summary = summary.clone();
+        }
+    }
+    if transcript.summary.is_some() || force {
+        let summary = transcript
+            .summary
+            .clone()
+            .unwrap_or_else(|| memo.summary.clone());
+        if let Ok(synthesis) = crate::resume::synthesize_memo_fields(
+            &transcript.text,
+            &transcript.language,
+            &summary,
+            Some(&memo),
+        ) {
+            crate::resume::apply_synthesis(&mut memo, &synthesis, force);
         }
     }
     if force || memo.notes.trim().is_empty() || notes_are_previous {
@@ -518,6 +533,7 @@ mod tests {
             archived_at: Utc::now(),
             memo: Memo {
                 title: "Call notes".into(),
+                topic: String::new(),
                 tags: vec!["note".into()],
                 people: Vec::new(),
                 project: String::new(),

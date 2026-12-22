@@ -2,7 +2,7 @@
 name = "plaud-decode"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Decode Plaud Note USB recordings and archive them as structured personal memos"
 license = "MIT"
 repository = "https://github.com/frett27/plaud-decode"
@@ -41,6 +41,7 @@ egui = { version = "0.38", optional = true }
 rfd = { version = "0.15", optional = true }
 png = { version = "0.17", optional = true }
 ureq = { version = "3.6.0", features = ["json"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [[bin]]
 name = "plaud-mcp"

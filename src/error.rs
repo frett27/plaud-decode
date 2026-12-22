@@ -8,6 +8,9 @@ pub enum Error {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
     #[error("no Plaud device found; plug it in over USB or pass --device PATH. Plaud documents USB file access for Note firmware earlier than V2.1, with Access via USB enabled in the Plaud App: https://support.plaud.ai/hc/en-us/articles/8127779432079-Why-can-t-I-see-my-recordings-after-I-plug-the-device-into-my-PC")]
     DeviceNotFound,
 

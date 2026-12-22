@@ -7,11 +7,15 @@ use plaud_decode::archive::{format_duration, split_csv};
 use plaud_decode::asr::decode_asr_file;
 use plaud_decode::device::{discover_devices, discover_first, list_recordings, open_device};
 use plaud_decode::ogg::write_ogg_opus;
+use plaud_decode::resume::{connect_local_cursor_account, cursor_account_status};
 use plaud_decode::speech::{
     format_timestamp, load_archived_transcript, setup_speech, transcribe_archived,
     TranscribeOptions,
 };
-use plaud_decode::{Archive, Memo, Preferences, ResumeProvider};
+use plaud_decode::timeline::{
+    load_archived_timeline, save_timeline, MarkerKind, MarkerState, TimelineMarker,
+};
+use plaud_decode::{Archive, Language, Memo, Preferences, ResumeProvider};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -85,6 +89,8 @@ pub enum Command {
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
         tags: Option<String>,
         #[arg(long)]
         people: Option<String>,
@@ -130,14 +136,46 @@ pub enum Command {
         /// Archived recording id
         id: String,
     },
+    /// Show or mark the recording timeline
+    Timeline {
+        /// Archived recording id
+        id: String,
+        /// Add a mark: decision, exchange, or status
+        #[arg(long)]
+        add: Option<String>,
+        /// Time in seconds from the start of the recording
+        #[arg(long)]
+        at: Option<f64>,
+        /// Optional end time in seconds
+        #[arg(long)]
+        end: Option<f64>,
+        /// Mark title
+        #[arg(long)]
+        title: Option<String>,
+        /// Mark note
+        #[arg(long)]
+        note: Option<String>,
+        /// Mark state: open or done
+        #[arg(long)]
+        state: Option<String>,
+    },
     /// Show or update folders for local data, archives, and transcriptions
     Prefs {
         #[command(subcommand)]
         action: Option<PrefsCommand>,
     },
+    /// Rebuild the archive SQLite FTS5 / TF-IDF index
+    Index,
+    /// Search the archive with FTS5 and TF-IDF
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum PrefsCommand {
     /// Print the folders and resume endpoint currently in use
     Show,
@@ -155,21 +193,39 @@ pub enum PrefsCommand {
         /// Store transcripts next to each archived recording
         #[arg(long)]
         transcripts_with_archive: bool,
-        /// Resume provider: ollama or openai
+        /// AI provider: ollama, openai, or cursor
         #[arg(long)]
         resume_provider: Option<String>,
-        /// Resume API base URL
+        /// AI API base URL, or `local` for the Cursor CLI
         #[arg(long)]
         resume_url: Option<String>,
-        /// Resume model name
+        /// AI model name
         #[arg(long)]
         resume_model: Option<String>,
-        /// Resume API key. Prefer PLAUD_RESUME_API_KEY for secrets.
+        /// AI API key. Prefer PLAUD_RESUME_API_KEY for secrets.
         #[arg(long)]
         resume_api_key: Option<String>,
+        /// Sampling temperature for summary and synthesis
+        #[arg(long)]
+        resume_temperature: Option<f32>,
+        /// Maximum tokens for summary and synthesis
+        #[arg(long)]
+        resume_max_tokens: Option<u32>,
+        /// AI request timeout in seconds
+        #[arg(long)]
+        resume_timeout: Option<u64>,
+        /// Path to the Cursor `agent` CLI
+        #[arg(long)]
+        cursor_cli: Option<String>,
+        /// Connect the AI API to the Cursor account signed in on this computer
+        #[arg(long)]
+        connect_cursor: bool,
         /// Clear a saved resume API key
         #[arg(long)]
         clear_resume_api_key: bool,
+        /// Interface language: system, en, or fr
+        #[arg(long)]
+        language: Option<String>,
     },
 }
 
@@ -185,6 +241,7 @@ pub fn run(cli: Cli) -> Result<()> {
         cli.archive.clone(),
         cli.transcripts.clone().map(Some),
     );
+    Preferences::effective().apply_language();
     if cli.mcp {
         return plaud_decode::mcp::run_stdio();
     }
@@ -199,6 +256,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Memo {
             id,
             title,
+            topic,
             tags,
             people,
             project,
@@ -209,6 +267,7 @@ pub fn run(cli: Cli) -> Result<()> {
             id,
             MemoPatch {
                 title,
+                topic,
                 tags,
                 people,
                 project,
@@ -240,7 +299,18 @@ pub fn run(cli: Cli) -> Result<()> {
             },
         ),
         Command::Transcript { id } => cmd_transcript(id),
+        Command::Timeline {
+            id,
+            add,
+            at,
+            end,
+            title,
+            note,
+            state,
+        } => cmd_timeline(id, add, at, end, title, note, state),
         Command::Prefs { action } => cmd_prefs(action.unwrap_or(PrefsCommand::Show)),
+        Command::Index => cmd_index(),
+        Command::Search { query, limit } => cmd_search(query, limit),
     }
 }
 
@@ -278,6 +348,71 @@ fn cmd_transcribe(id: Option<String>, all: bool, options: TranscribeOptions) -> 
             "wrote {}",
             archive.transcript_markdown_path(&archived).display()
         );
+    }
+    Ok(())
+}
+
+fn cmd_timeline(
+    id: String,
+    add: Option<String>,
+    at: Option<f64>,
+    end: Option<f64>,
+    title: Option<String>,
+    note: Option<String>,
+    state: Option<String>,
+) -> Result<()> {
+    let archive = open_archive()?;
+    let catalog = archive.load_catalog()?;
+    let archived = archive.find(&catalog, &id)?.clone();
+    let mut timeline = load_archived_timeline(&archive, &archived)?;
+    if let Some(kind) = add {
+        let kind = MarkerKind::parse(&kind)?;
+        let at = at.unwrap_or(0.0);
+        let title = title.unwrap_or_else(|| kind.as_str().to_string());
+        timeline.add_marker(TimelineMarker {
+            id: String::new(),
+            at,
+            end,
+            kind,
+            title,
+            note: note.unwrap_or_default(),
+            state: state
+                .as_deref()
+                .map(MarkerState::parse)
+                .unwrap_or(MarkerState::Open),
+            speaker: None,
+        });
+        let (_, saved) = save_timeline(&archive, &id, timeline)?;
+        timeline = saved;
+        println!(
+            "saved {} mark(s) for {}",
+            timeline.markers.len(),
+            archived.id
+        );
+    }
+    println!(
+        "{}  {}  {}  {}",
+        archived.id,
+        archived.memo.title,
+        archived.memo.status,
+        timeline.counts().label()
+    );
+    if timeline.markers.is_empty() {
+        println!("no timeline marks");
+        return Ok(());
+    }
+    for marker in &timeline.markers {
+        println!(
+            "{:<4} {:<10} {:<8} {:<8} {}",
+            marker.id,
+            format_timestamp(marker.at),
+            marker.kind,
+            marker.state,
+            marker.title
+        );
+        if !marker.note.trim().is_empty() {
+            println!("             {}", marker.note.trim());
+        }
     }
     Ok(())
 }
@@ -327,8 +462,18 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             println!("speech         {}", prefs.speech_home().display());
             println!("archive        {}", prefs.archive_dir.display());
             println!("transcriptions {}", prefs.transcripts_label());
+            println!("language       {}", prefs.language.as_str());
             println!("resume         {}", prefs.resume.label());
             println!("resume key     {}", prefs.resume.api_key_label());
+            println!("temperature    {}", prefs.resume.temperature);
+            println!("max tokens     {}", prefs.resume.max_tokens);
+            println!("timeout        {}s", prefs.resume.timeout_secs);
+            if prefs.resume.provider == ResumeProvider::Cursor {
+                match cursor_account_status(prefs.resume.cli_path.as_deref()) {
+                    Ok(status) => println!("cursor         {status}"),
+                    Err(err) => println!("cursor         {err}"),
+                }
+            }
             Ok(())
         }
         PrefsCommand::Set {
@@ -340,7 +485,13 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             resume_url,
             resume_model,
             resume_api_key,
+            resume_temperature,
+            resume_max_tokens,
+            resume_timeout,
+            cursor_cli,
+            connect_cursor,
             clear_resume_api_key,
+            language,
         } => {
             if data_dir.is_none()
                 && archive.is_none()
@@ -350,10 +501,16 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
                 && resume_url.is_none()
                 && resume_model.is_none()
                 && resume_api_key.is_none()
+                && resume_temperature.is_none()
+                && resume_max_tokens.is_none()
+                && resume_timeout.is_none()
+                && cursor_cli.is_none()
+                && !connect_cursor
                 && !clear_resume_api_key
+                && language.is_none()
             {
                 anyhow::bail!(
-                    "pass a folder flag or a resume flag such as --resume-provider, --resume-url, --resume-model, or --resume-api-key"
+                    "pass a folder flag, --language, or an AI flag such as --resume-provider, --resume-url, --resume-model, --resume-api-key, or --connect-cursor"
                 );
             }
             if transcripts.is_some() && transcripts_with_archive {
@@ -395,11 +552,34 @@ fn cmd_prefs(action: PrefsCommand) -> Result<()> {
             } else if let Some(key) = resume_api_key {
                 prefs.resume.api_key = Some(key);
             }
+            if let Some(value) = resume_temperature {
+                prefs.resume.temperature = value;
+            }
+            if let Some(value) = resume_max_tokens {
+                prefs.resume.max_tokens = value;
+            }
+            if let Some(value) = resume_timeout {
+                prefs.resume.timeout_secs = value;
+            }
+            if let Some(path) = cursor_cli {
+                prefs.resume.cli_path = Some(path);
+            }
+            if connect_cursor {
+                let status = connect_local_cursor_account(&mut prefs.resume)?;
+                println!("cursor         {status}");
+            }
+            if let Some(value) = language {
+                prefs.language = Language::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!("unknown language {value}; use system, en, or fr")
+                })?;
+            }
             prefs.save()?;
+            prefs.apply_language();
             println!("saved {}", Preferences::config_path().display());
             println!("data           {}", prefs.data_dir.display());
             println!("archive        {}", prefs.archive_dir.display());
             println!("transcriptions {}", prefs.transcripts_label());
+            println!("language       {}", prefs.language.as_str());
             println!("resume         {}", prefs.resume.label());
             println!("resume key     {}", prefs.resume.api_key_label());
             Ok(())
@@ -562,11 +742,30 @@ fn cmd_catalog(query: Option<String>) -> Result<()> {
     let archive = open_archive()?;
     let catalog = archive.load_catalog()?;
     let query = query.unwrap_or_default();
-    for rec in catalog
-        .recordings
-        .iter()
-        .filter(|r| r.matches_query(&query))
-    {
+    let indexed = if query.trim().is_empty() {
+        None
+    } else {
+        archive.search_index(&query, 200).ok()
+    };
+    let rows: Vec<_> = if let Some(hits) = indexed {
+        hits.into_iter()
+            .filter_map(|hit| {
+                catalog
+                    .recordings
+                    .iter()
+                    .find(|rec| rec.id == hit.id)
+                    .cloned()
+            })
+            .collect()
+    } else {
+        catalog
+            .recordings
+            .iter()
+            .filter(|r| r.matches_query(&query))
+            .cloned()
+            .collect()
+    };
+    for rec in rows {
         println!(
             "{:<12} {:<6} {:<9} {:<10} {}",
             rec.id,
@@ -575,6 +774,12 @@ fn cmd_catalog(query: Option<String>) -> Result<()> {
             format_duration(rec.duration_secs),
             rec.memo.title
         );
+        if !rec.memo.topic.is_empty() {
+            println!("             topic: {}", rec.memo.topic);
+        }
+        if !rec.memo.project.is_empty() {
+            println!("             project: {}", rec.memo.project);
+        }
         if !rec.memo.tags.is_empty() {
             println!("             tags: {}", rec.memo.tags.join(", "));
         }
@@ -585,8 +790,38 @@ fn cmd_catalog(query: Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_index() -> Result<()> {
+    let archive = open_archive()?;
+    let count = archive.rebuild_index()?;
+    println!(
+        "indexed {count} conversation(s) into {}",
+        archive.index_path().display()
+    );
+    Ok(())
+}
+
+fn cmd_search(query: String, limit: usize) -> Result<()> {
+    let archive = open_archive()?;
+    let hits = archive.search_index(&query, limit)?;
+    if hits.is_empty() {
+        println!("no matches");
+        return Ok(());
+    }
+    for hit in hits {
+        println!(
+            "{:<12} {:>6.3}  {}  [{} / {}]",
+            hit.id, hit.score, hit.title, hit.topic, hit.project
+        );
+        if !hit.snippet.is_empty() {
+            println!("             {}", hit.snippet);
+        }
+    }
+    Ok(())
+}
+
 struct MemoPatch {
     title: Option<String>,
+    topic: Option<String>,
     tags: Option<String>,
     people: Option<String>,
     project: Option<String>,
@@ -602,6 +837,9 @@ fn cmd_memo(id: String, patch: MemoPatch) -> Result<()> {
     let mut memo: Memo = current.memo;
     if let Some(title) = patch.title {
         memo.title = title;
+    }
+    if let Some(topic) = patch.topic {
+        memo.topic = topic;
     }
     if let Some(tags) = patch.tags {
         memo.tags = split_csv(&tags);

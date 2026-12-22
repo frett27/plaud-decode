@@ -18,12 +18,14 @@ Please keep recordings, serial numbers, and personal memos out of issues and pul
 ```bash
 git clone git@github.com:frett27/plaud-decode.git
 cd plaud-decode
+./check.sh
 cargo test
 cargo run -- --help
 cargo run -- gui
 cargo run -- speech setup
 cargo run -- transcribe --help
 cargo run -- transcript --help
+cargo run -- timeline --help
 cargo run -- --mcp
 ```
 
@@ -40,7 +42,7 @@ cargo build --release --no-default-features
 
 1. Fork the repository and create a branch from `main`.
 2. Keep changes focused.
-3. Run `cargo fmt` and `cargo test`.
+3. Run `./check.sh` and fix every reported QA failure.
 4. Describe the user-facing effect in the pull request.
 
 By contributing, you agree that your work is licensed under the MIT License.

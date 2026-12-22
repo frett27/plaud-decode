@@ -55,6 +55,14 @@ pub struct GuiSnapshot {
     pub overlay: bool,
     pub window: [f32; 2],
     pub pixels_per_point: f32,
+    #[serde(default)]
+    pub timeline_marks: usize,
+    #[serde(default)]
+    pub recording_pane: String,
+    #[serde(default)]
+    pub memo_pane: String,
+    #[serde(default)]
+    pub language: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -6,7 +6,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use crate::archive::Archive;
 use crate::debug;
+use crate::prefs::Preferences;
+use crate::speech::load_archived_transcript;
 
 /// Run the GUI debug MCP server on stdin/stdout.
 pub fn run_stdio() -> Result<()> {
@@ -112,6 +115,66 @@ fn tool_list() -> Vec<Value> {
                 }
             }),
         ),
+        tool(
+            "archive_list",
+            "List archived conversations from the local SQLite index.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Maximum items to return", "default": 50 }
+                }
+            }),
+        ),
+        tool(
+            "archive_search",
+            "Search archived conversations, memos, notes, and transcripts with FTS5 and TF-IDF.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search text" },
+                    "limit": { "type": "integer", "default": 20 }
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "archive_get",
+            "Retrieve one archived conversation, including memo fields.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Archived recording id" }
+                },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "archive_get_notes",
+            "Retrieve the personal memo notes, summary, topic, project, and tags for one conversation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "archive_get_transcript",
+            "Retrieve the transcript text and timed sentences for one archived conversation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "archive_reindex",
+            "Rebuild the archive SQLite FTS5 and TF-IDF index.",
+            json!({ "type": "object", "properties": {} }),
+        ),
     ]
 }
 
@@ -171,11 +234,166 @@ fn call_tool(params: &Value) -> Result<Value> {
                 ]
             }))
         }
+        "archive_list" => archive_tool_result(archive_list(&args)),
+        "archive_search" => archive_tool_result(archive_search(&args)),
+        "archive_get" => archive_tool_result(archive_get(&args)),
+        "archive_get_notes" => archive_tool_result(archive_get_notes(&args)),
+        "archive_get_transcript" => archive_tool_result(archive_get_transcript(&args)),
+        "archive_reindex" => archive_tool_result(archive_reindex()),
         other => Ok(json!({
             "content": [{ "type": "text", "text": format!("unknown tool {other}") }],
             "isError": true
         })),
     }
+}
+
+fn archive_tool_result(result: Result<Value>) -> Result<Value> {
+    match result {
+        Ok(value) => text_result(value),
+        Err(err) => Ok(json!({
+            "content": [{ "type": "text", "text": err.to_string() }],
+            "isError": true
+        })),
+    }
+}
+
+fn open_archive() -> Result<Archive> {
+    let prefs = Preferences::effective();
+    Archive::open_configured(prefs.archive_dir, prefs.transcripts_dir)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+fn archive_list(args: &Value) -> Result<Value> {
+    let archive = open_archive()?;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let hits = archive
+        .search_index("", limit)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(json!({
+        "archive": archive.root,
+        "count": hits.len(),
+        "conversations": hits.iter().map(hit_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn archive_search(args: &Value) -> Result<Value> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if query.is_empty() {
+        anyhow::bail!("query is required");
+    }
+    let archive = open_archive()?;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let hits = archive
+        .search_index(query, limit)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(json!({
+        "query": query,
+        "count": hits.len(),
+        "results": hits.iter().map(hit_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn archive_get(args: &Value) -> Result<Value> {
+    let id = required_id(args)?;
+    let archive = open_archive()?;
+    let catalog = archive
+        .load_catalog()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let rec = archive
+        .find(&catalog, &id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(json!({
+        "id": rec.id,
+        "kind": rec.kind.as_str(),
+        "started_at": rec.started_at,
+        "duration_secs": rec.duration_secs,
+        "memo": rec.memo,
+        "has_transcript": archive.transcript_json_path(rec).exists(),
+    }))
+}
+
+fn archive_get_notes(args: &Value) -> Result<Value> {
+    let id = required_id(args)?;
+    let archive = open_archive()?;
+    let catalog = archive
+        .load_catalog()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let rec = archive
+        .find(&catalog, &id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(json!({
+        "id": rec.id,
+        "title": rec.memo.title,
+        "topic": rec.memo.topic,
+        "project": rec.memo.project,
+        "tags": rec.memo.tags,
+        "people": rec.memo.people,
+        "status": rec.memo.status,
+        "summary": rec.memo.summary,
+        "notes": rec.memo.notes,
+    }))
+}
+
+fn archive_get_transcript(args: &Value) -> Result<Value> {
+    let id = required_id(args)?;
+    let archive = open_archive()?;
+    let catalog = archive
+        .load_catalog()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let rec = archive
+        .find(&catalog, &id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let Some(transcript) =
+        load_archived_transcript(&archive, rec).map_err(|err| anyhow::anyhow!("{err}"))?
+    else {
+        anyhow::bail!("no transcript.json for {id}");
+    };
+    Ok(json!({
+        "id": rec.id,
+        "title": rec.memo.title,
+        "language": transcript.language,
+        "speakers": transcript.speakers,
+        "summary": transcript.summary,
+        "text": transcript.text,
+        "segments": transcript.segments,
+    }))
+}
+
+fn archive_reindex() -> Result<Value> {
+    let archive = open_archive()?;
+    let count = archive
+        .rebuild_index()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(json!({
+        "archive": archive.root,
+        "indexed": count,
+        "database": archive.index_path(),
+    }))
+}
+
+fn required_id(args: &Value) -> Result<String> {
+    let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        anyhow::bail!("id is required");
+    }
+    Ok(id.to_string())
+}
+
+fn hit_json(hit: &crate::index::SearchHit) -> Value {
+    json!({
+        "id": hit.id,
+        "title": hit.title,
+        "topic": hit.topic,
+        "project": hit.project,
+        "snippet": hit.snippet,
+        "score": hit.score,
+        "fts_score": hit.fts_score,
+        "tfidf_score": hit.tfidf_score,
+    })
 }
 
 fn text_result(value: Value) -> Result<Value> {
@@ -289,6 +507,8 @@ mod tests {
             .collect();
         assert!(names.contains(&"gui_launch".to_string()));
         assert!(names.contains(&"gui_inspect".to_string()));
+        assert!(names.contains(&"archive_search".to_string()));
+        assert!(names.contains(&"archive_get_notes".to_string()));
     }
 
     #[test]

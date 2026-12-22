@@ -173,9 +173,11 @@ fn transcribe_samples(
     language: Option<&str>,
 ) -> Result<(Vec<TranscriptWord>, String)> {
     let whisper = load_whisper(model_dir)?;
-    let mut options = WhisperOptions::default();
-    options.beam_size = 5;
-    options.sampling_temperature = 0.0;
+    let options = WhisperOptions {
+        beam_size: 5,
+        sampling_temperature: 0.0,
+        ..Default::default()
+    };
 
     match whisper.generate_segments(samples, language, &options) {
         Ok(segments) => {
@@ -243,9 +245,11 @@ fn load_whisper(model_dir: &Path) -> Result<Whisper> {
     let requested = std::env::var("PLAUD_WHISPER_DEVICE").unwrap_or_else(|_| "auto".into());
     let try_cuda = requested != "cpu";
     if try_cuda {
-        let mut config = Config::default();
-        config.device = Device::CUDA;
-        config.compute_type = ComputeType::INT8;
+        let config = Config {
+            device: Device::CUDA,
+            compute_type: ComputeType::INT8,
+            ..Default::default()
+        };
         match Whisper::new(model_dir, config) {
             Ok(whisper) => {
                 eprintln!("using CUDA int8");
@@ -261,9 +265,11 @@ fn load_whisper(model_dir: &Path) -> Result<Whisper> {
         }
     }
 
-    let mut config = Config::default();
-    config.device = Device::CPU;
-    config.compute_type = ComputeType::INT8;
+    let config = Config {
+        device: Device::CPU,
+        compute_type: ComputeType::INT8,
+        ..Default::default()
+    };
     Whisper::new(model_dir, config)
         .map_err(|err| Error::Message(format!("failed to load Whisper model: {err}")))
 }
@@ -319,8 +325,8 @@ fn load_wav_mono(path: &Path) -> Result<Vec<f32>> {
     }
     let data = data.ok_or_else(|| Error::Message("WAV file has no data chunk".into()))?;
     let mut samples = Vec::with_capacity(data.len() / 2);
-    for pair in data.chunks_exact(2) {
-        let value = i16::from_le_bytes([pair[0], pair[1]]);
+    for pair in data.as_chunks::<2>().0 {
+        let value = i16::from_le_bytes(*pair);
         samples.push(value as f32 / 32768.0);
     }
     let peak = samples
@@ -408,8 +414,8 @@ fn spectral_embedding(clip: &[f32]) -> Vec<f32> {
     const BANDS: usize = 20;
     let frame = 400;
     let hop = 160;
-    let mut means = vec![0.0_f32; BANDS];
-    let mut sq = vec![0.0_f32; BANDS];
+    let mut means = [0.0_f32; BANDS];
+    let mut sq = [0.0_f32; BANDS];
     let mut frames = 0_usize;
     let mut offset = 0;
     while offset + frame <= clip.len() {

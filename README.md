@@ -47,12 +47,12 @@ If the laptop never shows a `PLAUD_NOTE` volume, check the firmware version in t
 
 | Surface | Role |
 | --- | --- |
-| CLI `plaud` | Scan the device, list recordings, decode one file, import, clear archived files from the Note, transcribe, show timed sentences, search the catalog, edit memos, and serve the GUI debug MCP with `--mcp` |
-| Desktop GUI | Same workflow in a window: device library, archive, playback, transcription mastering, memo editor, and a Preferences menu for local folders |
-| Archive on disk | `source.asr`, `audio.ogg`, `transcript.json`, `transcript.md`, `meta.json`, `memo.md`, plus `catalog.json` |
-| Speech | Local Whisper transcription, word timestamps, multi-speaker clustering, and a resume from Ollama or any OpenAI-compatible API |
+| CLI `plaud` | Scan the device, list recordings, decode one file, import, clear archived files from the Note, transcribe, show timed sentences, mark the timeline, search the catalog, edit memos, and serve the GUI debug MCP with `--mcp` |
+| Desktop GUI | Same workflow in a window: device library, archive, timeline, playback, transcription mastering, memo editor, and a Preferences menu for language, local folders, and the AI API |
+| Archive on disk | `source.asr`, `audio.ogg`, `transcript.json`, `transcript.md`, `timeline.json`, `meta.json`, `memo.md`, `catalog.json`, and `archive.sqlite` |
+| Speech | Local Whisper transcription, word timestamps, multi-speaker clustering, and a resume from Ollama, any OpenAI-compatible API, or the local Cursor account |
 
-Audio stays on your machine. The tools read the USB volume and write a folder you choose. A resume can use local Ollama, or send the transcript text to an API you configure.
+Audio stays on your machine. The tools read the USB volume and write a folder you choose. A resume or memo synthesis can use local Ollama, the Cursor account signed in on this computer, or send the transcript text to an API you configure.
 
 ## Requirements
 
@@ -124,16 +124,33 @@ Then transcribe an archived recording:
 ./target/release/plaud transcribe --all --model large-v3-turbo
 ```
 
-Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, stores word and sentence timestamps, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and the configured resume AI writes a short resume into the memo. The default is local Ollama with `qwen3.5:4b`. Switch to any OpenAI-compatible API in Preferences, or with:
+Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, stores word and sentence timestamps, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and the configured AI writes a short resume into the memo, then synthesizes topic, project, and tags. The default is local Ollama with `qwen3.5:4b`. Switch to any OpenAI-compatible API, or connect the Cursor account already signed in on this computer:
 
 ```bash
 plaud prefs set --resume-provider openai \
   --resume-url https://api.openai.com/v1 \
   --resume-model gpt-4o-mini
 export PLAUD_RESUME_API_KEY=...
+plaud prefs set --connect-cursor --resume-model auto
 ```
 
-The same OpenAI-compatible path works with OpenRouter, Groq, LM Studio, vLLM, and Ollama's `/v1` endpoint. `PLAUD_OLLAMA_HOST` and `PLAUD_OLLAMA_MODEL` still override the local Ollama defaults.
+The same OpenAI-compatible path works with OpenRouter, Groq, LM Studio, vLLM, and Ollama's `/v1` endpoint. Cursor uses the local `agent` CLI in ask mode. `PLAUD_OLLAMA_HOST` and `PLAUD_OLLAMA_MODEL` still override the local Ollama defaults.
+
+### Cursor API access
+
+Use a Cursor user API key with the local `agent` CLI. Create the key in [Cursor Dashboard → API Keys](https://cursor.com/dashboard/api), then export it before transcription or memo synthesis:
+
+```bash
+plaud prefs set --connect-cursor --resume-model auto
+export CURSOR_API_KEY=...
+agent status
+```
+
+`CURSOR_API_KEY` is the documented Cursor access for scripts and apps. The CLI also accepts `agent --api-key`. Browser login with `agent login` still works on this computer. Official notes: [Cursor CLI authentication](https://cursor.com/docs/cli/reference/authentication).
+
+Keep the key in the environment. Do not commit it, and do not put it in the archive.
+
+Cursor Cloud Agents API (`https://api.cursor.com/v1/agents`) uses the same kind of key, and it is meant for coding agents on repositories. Plaud Decode uses the local CLI for resumes and memo synthesis. Cursor does not provide an OpenAI-compatible Chat Completions endpoint. For a normal HTTP API with a key, choose **OpenAI-compatible API** and a provider such as OpenAI or OpenRouter.
 
 Show the timed sentences later with:
 
@@ -187,18 +204,24 @@ plaud clear --yes
 plaud clear --id 1795635608 --yes
 plaud catalog
 plaud catalog --query call
+plaud search "follow-up"
+plaud index
 plaud speech setup
 plaud transcribe 1795635608
 plaud transcript 1795635608
+plaud timeline 1795635608
+plaud timeline 1795635608 --add decision --at 92.4 --title "Keep the Friday date"
 plaud prefs
 plaud prefs set --archive ~/Documents/PlaudArchive --data-dir ~/.local/share/plaud-decode
 plaud prefs set --resume-provider openai --resume-url https://api.openai.com/v1 --resume-model gpt-4o-mini
+plaud prefs set --connect-cursor --resume-temperature 0.2 --resume-max-tokens 700
 plaud --mcp
 plaud memo 1795635608 \
   --title "Short call" \
   --tags "call,follow-up" \
   --people "Alex" \
   --project "Inbox" \
+  --topic "Tuesday notes" \
   --summary "Asked for the notes from Tuesday." \
   --status reviewed
 ```
@@ -211,11 +234,13 @@ plaud memo 1795635608 \
 
 `clear` lists archived recordings that can be removed from the Note. `clear --yes` deletes those `.ASR` files from the USB volume after checking that the local `source.asr` copy still matches. Unarchived recordings stay on the device. Local archive copies stay on the computer.
 
-`catalog --query` matches id, title, project, summary, notes, kind, status, tags, and people.
+`catalog --query` and `search` use the SQLite index in `archive.sqlite` (FTS5 plus TF-IDF) over title, topic, project, tags, people, summary, notes, transcript, and timeline marks. `index` rebuilds that database.
+
+`timeline <id>` lists marks on a recording. `--add decision|exchange|status` writes a mark at `--at` seconds, with optional `--title`, `--note`, `--end`, and `--state open|done`.
 
 Memo status is one of `inbox`, `reviewed`, `archived`.
 
-`prefs` prints the folders and resume endpoint currently in use. `prefs set` saves the local data, archive, transcriptions, and resume API settings. Preferences live in `~/.config/plaud-decode/preferences.json`. Prefer `PLAUD_RESUME_API_KEY` over storing a key on disk.
+`prefs` prints the folders, interface language, and AI endpoint currently in use. `prefs set` saves the local data, archive, transcriptions, language, and AI API settings, including `--connect-cursor` for the local Cursor CLI. `--language system|en|fr` chooses the desktop interface language. Preferences live in `~/.config/plaud-decode/preferences.json`. Prefer `PLAUD_RESUME_API_KEY` over storing an OpenAI-compatible key on disk. For Cursor, prefer `CURSOR_API_KEY` in the environment. `PLAUD_UI_LANGUAGE` overrides the saved interface language for one run.
 
 ## Desktop app
 
@@ -229,20 +254,21 @@ cargo run -- gui
 
 The window is split into three panes:
 
-1. **Library** — *On device* lists USB recordings; *Archive* lists imported memos. Search filters title, tag, and id.
-2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Remove from device** deletes that archived file from the Note. **Play** starts the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the configured resume AI. After transcription, **Transcript mastering** lists each sentence with its original time frame. Play a sentence or a word to hear that clip, edit the speaker or text, then **Save transcript** or **Consolidate into memo**.
-3. **Personal memo** — title, project, tags, people, status, summary, and notes. **Save memo** writes `meta.json`, `memo.md`, and `catalog.json`. **Consolidate into memo** copies the cleaned dialogue into notes and marks an inbox item as reviewed.
+1. **Library** — *On device* lists USB recordings; *Archive* lists imported memos; *Timeline* lists archived recordings by date with memo status and mark counts. Search filters title, tag, and id.
+2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Remove from device** deletes that archived file from the Note. **Play** starts the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the configured resume AI. After import, **Timeline** shows speaker exchanges on a time bar. Click the bar or a sentence to hear that moment, then **Mark decision**, **Mark exchange**, or **Mark status**. Marks stay in `timeline.json` and can be played, edited, closed, or deleted. After transcription, **Transcript mastering** lists each sentence with its original time frame. Play a sentence or a word to hear that clip, edit the speaker or text, then **Save transcript** or **Consolidate into memo**.
+3. **Personal memo** — title, topic, project, tags, people, status, summary, and notes. **Save memo** writes `meta.json`, `memo.md`, and `catalog.json`. **Synthesize with AI** fills summary, topic, project, and tags from the conversation. **Consolidate into memo** copies the cleaned dialogue into notes and marks an inbox item as reviewed.
 
 ![Archive memo editor](docs/images/gui-memo.png)
 
 **Import all** walks every recording currently on the device. **Clear archived** deletes imported notes and calls from the Note after a confirmation, so the recorder can take new recordings. Unarchived items stay on the device. Refresh reloads the volume and the catalog. Import and clear run in the background so the window stays responsive.
 
-**File → Preferences** (or the **Preferences** button) sets folders and the resume AI:
+**File → Preferences** (or the **Preferences** button) sets the interface language, folders, and the AI API:
 
+- **Language** — System (follows the computer locale), English, or French
 - **Local data** — speech models and other application files
-- **Archives** — imported recordings, decoded audio, memos, and `catalog.json`
+- **Archives** — imported recordings, decoded audio, memos, `catalog.json`, and `archive.sqlite`
 - **Transcriptions** — `transcript.json` and `transcript.md`, either next to each recording or in a folder of their own
-- **Resume AI** — local Ollama, or any OpenAI-compatible API URL, model, and optional key
+- **AI API** — local Ollama, any OpenAI-compatible API URL, model, key, temperature, max tokens, and timeout, or **Connect local Cursor account** to use the local Cursor CLI. For Cursor API access, create a user API key in the Cursor Dashboard and set `CURSOR_API_KEY` before running the app.
 
 Saved paths and resume settings apply to later CLI commands as well. Existing files stay where they are; new imports and transcripts use the folders you choose.
 
@@ -257,6 +283,7 @@ Default transcriptions: next to each archived recording.
 ```text
 PlaudArchive/
   catalog.json
+  archive.sqlite
   device.json
   recordings/
     notes/2026/11/10/1794325208/
@@ -264,6 +291,7 @@ PlaudArchive/
       audio.ogg
       transcript.json
       transcript.md
+      timeline.json
       meta.json
       memo.md
     calls/2026/11/17/1794906455/
@@ -271,11 +299,12 @@ PlaudArchive/
       audio.ogg
       transcript.json
       transcript.md
+      timeline.json
       meta.json
       memo.md
 ```
 
-Each memo stores title, project, tags, people, summary, notes, and status. `memo.md` is Markdown with YAML front matter, so the archive stays readable without the app.
+Each memo stores title, topic, project, tags, people, summary, notes, and status. Timeline marks for decisions, exchanges, and status live in `timeline.json` and are copied into `memo.md`. `archive.sqlite` lists every archived conversation and indexes it for search. `memo.md` is Markdown with YAML front matter, so the archive stays readable without the app.
 
 ## GUI debug MCP
 
@@ -287,7 +316,7 @@ plaud --mcp
 cargo run -- --mcp
 ```
 
-The same server is also available as `plaud-mcp` for older configs. Cursor loads it from `.cursor/mcp.json` after `cargo build`. Useful tools: `gui_launch`, `gui_view`, `gui_inspect`, `gui_fps`, `gui_timings`, `gui_overlay`. GUI test steps live in [`.cursor/skills/test-plaud-gui/SKILL.md`](.cursor/skills/test-plaud-gui/SKILL.md).
+The same server is also available as `plaud-mcp` for older configs. Cursor loads it from `.cursor/mcp.json` after `cargo build`. GUI tools: `gui_launch`, `gui_view`, `gui_inspect`, `gui_fps`, `gui_timings`, `gui_overlay`. Archive tools: `archive_list`, `archive_search`, `archive_get`, `archive_get_notes`, `archive_get_transcript`, `archive_reindex`. GUI test steps live in [`.cursor/skills/test-plaud-gui/SKILL.md`](.cursor/skills/test-plaud-gui/SKILL.md).
 
 ## Specs
 
@@ -310,8 +339,11 @@ archive.import_all(&device, &recordings)?;
 ## Tests
 
 ```bash
+./check.sh
 cargo test
 ```
+
+`./check.sh` is the publication QA gate. It checks format, Clippy, tests, the CLI-only build, and the GUI release build.
 
 Fixture tests always run. Tests that talk to a mounted Plaud Note skip themselves when no volume is present.
 
@@ -326,7 +358,7 @@ This project does not:
 - talk to Plaud cloud APIs
 - upload or sync recordings
 - send audio to a cloud speech API; transcription stays local
-- require one specific resume vendor; any OpenAI-compatible API can write the resume
+- require one specific resume vendor; Ollama, any OpenAI-compatible API, or the local Cursor account can write the resume
 - restore USB access on firmware that Plaud has closed
 
 Use it on recordings you own or are allowed to process. Product specs, firmware policy, and app features can change; the [Plaud website](https://www.plaud.ai/) and [help center](https://support.plaud.ai/) are the source of truth for the device.
