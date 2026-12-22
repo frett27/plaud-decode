@@ -10,4 +10,5 @@
 *.pem
 *.key
 /speech/.venv
-/speech/models
+/speech/models/*
+!/speech/models/README.md

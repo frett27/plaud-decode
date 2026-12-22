@@ -11,7 +11,7 @@ use plaud_decode::speech::{
     format_timestamp, load_archived_transcript, setup_speech, transcribe_archived,
     TranscribeOptions,
 };
-use plaud_decode::{Archive, Memo};
+use plaud_decode::{Archive, Memo, Preferences};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,13 +21,25 @@ use plaud_decode::{Archive, Memo};
     version
 )]
 pub struct Cli {
-    /// Archive directory (default: ~/Documents/PlaudArchive)
+    /// Archive directory (default: saved preference or ~/Documents/PlaudArchive)
     #[arg(long, global = true)]
     pub archive: Option<PathBuf>,
+
+    /// Local data directory for speech tools (default: saved preference or XDG data dir)
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Transcriptions directory (default: saved preference, or next to each recording)
+    #[arg(long, global = true)]
+    pub transcripts: Option<PathBuf>,
 
     /// Plaud mount point (default: auto-detect)
     #[arg(long, global = true)]
     pub device: Option<PathBuf>,
+
+    /// Run the embedded GUI debug MCP server on stdin/stdout
+    #[arg(long, global = true)]
+    pub mcp: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -53,6 +65,15 @@ pub enum Command {
         #[arg(long)]
         id: Option<String>,
     },
+    /// Delete archived recordings from the Plaud Note so it can record again
+    Clear {
+        /// Clear a single archived recording id
+        #[arg(long)]
+        id: Option<String>,
+        /// Confirm deletion of the device files
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show the personal archive catalog
     Catalog {
         #[arg(long)]
@@ -76,7 +97,7 @@ pub enum Command {
         #[arg(long)]
         status: Option<String>,
     },
-    /// Install the local Whisper / speaker / summary toolchain
+    /// Prepare local Whisper models for in-process transcription
     Speech {
         #[command(subcommand)]
         action: SpeechCommand,
@@ -89,7 +110,7 @@ pub enum Command {
         #[arg(long)]
         all: bool,
         /// Whisper model name (tiny, base, small, medium, large-v3)
-        #[arg(long, default_value = "small")]
+        #[arg(long, default_value = "large-v3-turbo")]
         model: String,
         /// Force a new transcription even if transcript.json already exists
         #[arg(long)]
@@ -109,22 +130,57 @@ pub enum Command {
         /// Archived recording id
         id: String,
     },
+    /// Show or update folders for local data, archives, and transcriptions
+    Prefs {
+        #[command(subcommand)]
+        action: Option<PrefsCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrefsCommand {
+    /// Print the folders currently in use
+    Show,
+    /// Save preferred folders
+    Set {
+        /// Local data directory for speech tools
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Archive directory
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Directory for transcript.json and transcript.md
+        #[arg(long)]
+        transcripts: Option<PathBuf>,
+        /// Store transcripts next to each archived recording
+        #[arg(long)]
+        transcripts_with_archive: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SpeechCommand {
-    /// Create the local speech virtualenv and download Python dependencies
+    /// Prepare local Whisper models and check transcription tools
     Setup,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
+    Preferences::set_runtime_overrides(
+        cli.data_dir.clone(),
+        cli.archive.clone(),
+        cli.transcripts.clone().map(Some),
+    );
+    if cli.mcp {
+        return plaud_decode::mcp::run_stdio();
+    }
     match cli.command.unwrap_or(Command::Gui) {
-        Command::Gui => run_gui(cli.archive, cli.device),
+        Command::Gui => run_gui(cli.device),
         Command::Scan => cmd_scan(cli.device),
         Command::List => cmd_list(cli.device),
         Command::Decode { input, output } => cmd_decode(input, output),
-        Command::Import { id } => cmd_import(cli.archive, cli.device, id),
-        Command::Catalog { query } => cmd_catalog(cli.archive, query),
+        Command::Import { id } => cmd_import(cli.device, id),
+        Command::Clear { id, yes } => cmd_clear(cli.device, id, yes),
+        Command::Catalog { query } => cmd_catalog(query),
         Command::Memo {
             id,
             title,
@@ -135,7 +191,6 @@ pub fn run(cli: Cli) -> Result<()> {
             notes,
             status,
         } => cmd_memo(
-            cli.archive,
             id,
             MemoPatch {
                 title,
@@ -159,7 +214,6 @@ pub fn run(cli: Cli) -> Result<()> {
             no_summary,
             language,
         } => cmd_transcribe(
-            cli.archive,
             id,
             all,
             TranscribeOptions {
@@ -170,7 +224,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 force,
             },
         ),
-        Command::Transcript { id } => cmd_transcript(cli.archive, id),
+        Command::Transcript { id } => cmd_transcript(id),
+        Command::Prefs { action } => cmd_prefs(action.unwrap_or(PrefsCommand::Show)),
     }
 }
 
@@ -180,13 +235,8 @@ fn cmd_speech_setup() -> Result<()> {
     Ok(())
 }
 
-fn cmd_transcribe(
-    archive: Option<PathBuf>,
-    id: Option<String>,
-    all: bool,
-    options: TranscribeOptions,
-) -> Result<()> {
-    let archive = Archive::open(archive_root(archive))?;
+fn cmd_transcribe(id: Option<String>, all: bool, options: TranscribeOptions) -> Result<()> {
+    let archive = open_archive()?;
     let catalog = archive.load_catalog()?;
     let ids: Vec<String> = if all {
         catalog.recordings.iter().map(|r| r.id.clone()).collect()
@@ -217,8 +267,8 @@ fn cmd_transcribe(
     Ok(())
 }
 
-fn cmd_transcript(archive: Option<PathBuf>, id: String) -> Result<()> {
-    let archive = Archive::open(archive_root(archive))?;
+fn cmd_transcript(id: String) -> Result<()> {
+    let archive = open_archive()?;
     let catalog = archive.load_catalog()?;
     let archived = archive.find(&catalog, &id)?;
     let Some(transcript) = load_archived_transcript(&archive, archived)? else {
@@ -245,8 +295,63 @@ fn cmd_transcript(archive: Option<PathBuf>, id: String) -> Result<()> {
     Ok(())
 }
 
-fn archive_root(explicit: Option<PathBuf>) -> PathBuf {
-    explicit.unwrap_or_else(Archive::default_root)
+fn open_archive() -> Result<Archive> {
+    let prefs = Preferences::effective();
+    Ok(Archive::open_configured(
+        prefs.archive_dir,
+        prefs.transcripts_dir,
+    )?)
+}
+
+fn cmd_prefs(action: PrefsCommand) -> Result<()> {
+    match action {
+        PrefsCommand::Show => {
+            let prefs = Preferences::effective();
+            println!("config         {}", Preferences::config_path().display());
+            println!("data           {}", prefs.data_dir.display());
+            println!("speech         {}", prefs.speech_home().display());
+            println!("archive        {}", prefs.archive_dir.display());
+            println!("transcriptions {}", prefs.transcripts_label());
+            Ok(())
+        }
+        PrefsCommand::Set {
+            data_dir,
+            archive,
+            transcripts,
+            transcripts_with_archive,
+        } => {
+            if data_dir.is_none()
+                && archive.is_none()
+                && transcripts.is_none()
+                && !transcripts_with_archive
+            {
+                anyhow::bail!(
+                    "pass --data-dir, --archive, --transcripts, or --transcripts-with-archive"
+                );
+            }
+            if transcripts.is_some() && transcripts_with_archive {
+                anyhow::bail!("pass either --transcripts or --transcripts-with-archive");
+            }
+            let mut prefs = Preferences::load();
+            if let Some(path) = data_dir {
+                prefs.data_dir = path;
+            }
+            if let Some(path) = archive {
+                prefs.archive_dir = path;
+            }
+            if transcripts_with_archive {
+                prefs.transcripts_dir = None;
+            } else if let Some(path) = transcripts {
+                prefs.transcripts_dir = Some(path);
+            }
+            prefs.save()?;
+            println!("saved {}", Preferences::config_path().display());
+            println!("data           {}", prefs.data_dir.display());
+            println!("archive        {}", prefs.archive_dir.display());
+            println!("transcriptions {}", prefs.transcripts_label());
+            Ok(())
+        }
+    }
 }
 
 fn resolve_device(explicit: Option<PathBuf>) -> Result<plaud_decode::DeviceInfo> {
@@ -317,10 +422,10 @@ fn cmd_decode(input: PathBuf, output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_import(archive: Option<PathBuf>, device: Option<PathBuf>, id: Option<String>) -> Result<()> {
+fn cmd_import(device: Option<PathBuf>, id: Option<String>) -> Result<()> {
     let info = resolve_device(device)?;
     let recordings = list_recordings(&info)?;
-    let archive = Archive::open(archive_root(archive))?;
+    let archive = open_archive()?;
     let selected: Vec<_> = match id {
         Some(id) => recordings.into_iter().filter(|r| r.id == id).collect(),
         None => recordings,
@@ -342,8 +447,66 @@ fn cmd_import(archive: Option<PathBuf>, device: Option<PathBuf>, id: Option<Stri
     Ok(())
 }
 
-fn cmd_catalog(archive: Option<PathBuf>, query: Option<String>) -> Result<()> {
-    let archive = Archive::open(archive_root(archive))?;
+fn cmd_clear(device: Option<PathBuf>, id: Option<String>, yes: bool) -> Result<()> {
+    let info = resolve_device(device)?;
+    let recordings = list_recordings(&info)?;
+    let archive = open_archive()?;
+    let catalog = archive.load_catalog()?;
+    let selected: Vec<_> = match &id {
+        Some(id) => recordings.into_iter().filter(|r| r.id == *id).collect(),
+        None => recordings,
+    };
+    if selected.is_empty() {
+        anyhow::bail!("no matching recordings on the device");
+    }
+    if let Some(id) = &id {
+        if archive.find(&catalog, id).is_err() {
+            anyhow::bail!(
+                "recording {id} is still only on the device; import it before removing it"
+            );
+        }
+    }
+    let archived: Vec<_> = selected
+        .iter()
+        .filter(|r| catalog.recordings.iter().any(|item| item.id == r.id))
+        .cloned()
+        .collect();
+    let kept = selected.len().saturating_sub(archived.len());
+    if archived.is_empty() {
+        anyhow::bail!("no archived recordings to remove from the device; import them first");
+    }
+    if !yes {
+        println!(
+            "would remove {} archived recording(s) from {}",
+            archived.len(),
+            info.mount.display()
+        );
+        for rec in &archived {
+            println!(
+                "  {}  {}  {}",
+                rec.id,
+                rec.kind,
+                format_duration(rec.duration_secs)
+            );
+        }
+        if kept > 0 {
+            println!("would keep {kept} unarchived recording(s) on the device");
+        }
+        anyhow::bail!("re-run with --yes to delete these files from the device");
+    }
+    let report = archive.remove_archived_from_device(&info, &selected)?;
+    println!("{}", report.summary());
+    for (id, err) in &report.failed {
+        eprintln!("failed {id}: {err}");
+    }
+    if !report.failed.is_empty() && report.removed.is_empty() {
+        anyhow::bail!("could not remove archived recordings from the device");
+    }
+    Ok(())
+}
+
+fn cmd_catalog(query: Option<String>) -> Result<()> {
+    let archive = open_archive()?;
     let catalog = archive.load_catalog()?;
     let query = query.unwrap_or_default();
     for rec in catalog
@@ -379,8 +542,8 @@ struct MemoPatch {
     status: Option<String>,
 }
 
-fn cmd_memo(archive: Option<PathBuf>, id: String, patch: MemoPatch) -> Result<()> {
-    let archive = Archive::open(archive_root(archive))?;
+fn cmd_memo(id: String, patch: MemoPatch) -> Result<()> {
+    let archive = open_archive()?;
     let catalog = archive.load_catalog()?;
     let current = archive.find(&catalog, &id)?.clone();
     let mut memo: Memo = current.memo;
@@ -410,14 +573,14 @@ fn cmd_memo(archive: Option<PathBuf>, id: String, patch: MemoPatch) -> Result<()
     Ok(())
 }
 
-fn run_gui(archive: Option<PathBuf>, device: Option<PathBuf>) -> Result<()> {
+fn run_gui(device: Option<PathBuf>) -> Result<()> {
     #[cfg(feature = "gui")]
     {
-        crate::gui::run(archive_root(archive), device)
+        crate::gui::run(device)
     }
     #[cfg(not(feature = "gui"))]
     {
-        let _ = (archive, device);
+        let _ = device;
         anyhow::bail!("this binary was built without the gui feature");
     }
 }

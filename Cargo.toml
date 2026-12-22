@@ -22,7 +22,7 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui"]
+gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:png"]
 
 [dependencies]
 anyhow = "1.0"
@@ -35,8 +35,15 @@ serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 walkdir = "3.0"
+ct2rs = { version = "0.12", features = ["whisper"] }
 eframe = { version = "0.38", optional = true }
 egui = { version = "0.38", optional = true }
+rfd = { version = "0.15", optional = true }
+png = { version = "0.17", optional = true }
+
+[[bin]]
+name = "plaud-mcp"
+path = "src/bin/plaud_mcp.rs"
 
 [dev-dependencies]
 tempfile = "3.0"

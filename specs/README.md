@@ -20,10 +20,11 @@ Function IDs are stable. Add a new ID when a new capability appears. Do not reus
 
 | Layer | Prefix | Meaning |
 | --- | --- | --- |
-| Device | `F-DEV` | Discover and read a USB Plaud Note volume |
-| Audio | `F-AUD` | Inspect, decode, and wrap `.ASR` audio |
+| Device | `F-DEV` | Discover, read, and clear archived files from a USB Plaud Note volume |
+| Audio | `F-AUD` | Inspect, decode, wrap, and play `.ASR` / Ogg audio |
 | Archive | `F-ARC` | Persist recordings, catalog, and memos |
 | Speech | `F-SPH` | Local transcription, speakers, and resume |
+| Preferences | `F-PREF` | Local data, archive, and transcription folders |
 | Surface | `F-CLI` / `F-GUI` | CLI and desktop entry points |
 | Library | `F-LIB` | Public crate API used by the surfaces |
 

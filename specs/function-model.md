@@ -12,13 +12,16 @@ This document is the consolidated function model. Implementation names are given
 
 - Plaud Note USB volume, when firmware still exposes mass storage
 - Local filesystem archive
-- `ffmpeg`, Python speech environment, optional local Ollama
-- Desktop audio player through `xdg-open`
+- `ffmpeg`, in-process Whisper transcription, optional local Ollama
+- Desktop audio player through `ffplay`, `mpv`, `vlc`, or `xdg-open`
 
 **Out of scope:** Plaud cloud, Bluetooth/Wi-Fi transfer, `PLAUD.AI` decryption, firmware V2.1+ USB restore.
 
 **Default archive:** `~/Documents/PlaudArchive`  
-**Speech home:** `~/.local/share/plaud-decode/speech` unless `PLAUD_SPEECH_HOME` is set.
+**Default local data:** `~/.local/share/plaud-decode`  
+**Speech home:** `{data_dir}/speech`, unless `PLAUD_SPEECH_HOME` is set.  
+**Default transcriptions:** next to each archived recording.  
+**Preferences file:** `~/.config/plaud-decode/preferences.json` unless `PLAUD_PREFS_PATH` is set.
 
 ## 2. Data model
 
@@ -71,8 +74,9 @@ PlaudArchive/
 | `Memo` | title, tags, people, project, summary, notes, status (`inbox`/`reviewed`/`archived`) |
 | `ArchivedRecording` | id, kind, started_at, duration, frames, size, sha256, source_name, device_serial, relative_dir, archived_at, memo |
 | `Catalog` | version, updated_at, recordings |
-| `Transcript` | language, model, speakers, segments, text, summary |
+| `Transcript` | language, model, speakers, words, segments, text, summary |
 | `TranscriptSegment` | start, end, text, speaker |
+| `TranscriptWord` | start, end, text, speaker |
 
 ## 3. Function catalog
 
@@ -107,6 +111,14 @@ Each function lists: purpose, inputs, outputs, rules, and implementation.
 - **Rules:** filename stem must be a Unix timestamp; inspect uses F-AUD-02.
 - **Impl:** `device::list_recordings`
 
+#### F-DEV-05 Delete recording from volume
+- **Purpose:** remove one `.ASR` file from the USB volume.
+- **Inputs:** `DeviceInfo`, `DeviceRecording`.
+- **Outputs:** the file is gone; an empty date folder under `NOTES/` or `CALLS/` is removed.
+- **Rules:** the path must resolve under this mount’s `NOTES/` or `CALLS/` and end in `.ASR`. `MODEL.txt`, `NOTES/`, and `CALLS/` stay in place.
+- **Errors:** `UnsafeDevicePath`.
+- **Impl:** `device::delete_recording`
+
 ### 3.2 Audio
 
 #### F-AUD-01 Detect container
@@ -134,6 +146,13 @@ Each function lists: purpose, inputs, outputs, rules, and implementation.
 - **Inputs:** `AsrAudio`, output path.
 - **Outputs:** `audio.ogg` with OpusHead, OpusTags, 50 frames per page.
 - **Impl:** `ogg::write_ogg_opus`
+
+#### F-AUD-05 Play time range
+- **Purpose:** play `audio.ogg`, optionally limited to a start/end clip.
+- **Inputs:** audio path, optional start and end seconds.
+- **Outputs:** local playback process.
+- **Rules:** prefer `ffplay`, then `mpv`, then `vlc`; pad short clips so a word remains audible; stop any previous clip first.
+- **Impl:** `playback::ClipPlayer`
 
 ### 3.3 Archive
 
@@ -184,20 +203,34 @@ Each function lists: purpose, inputs, outputs, rules, and implementation.
 
 #### F-ARC-08 Resolve artifact paths
 - **Purpose:** locate `audio.ogg`, recording dir, transcript files.
-- **Impl:** `Archive::audio_path`, `recording_dir_for`, `transcript_json_path`, `transcript_markdown_path`
+- **Rules:** if a transcriptions folder is configured, new transcripts are written under `{transcripts_dir}/{id}/`. Existing files next to the recording still resolve.
+- **Impl:** `Archive::audio_path`, `recording_dir_for`, `transcript_json_path`, `transcript_markdown_path`, `transcript_write_dir`
+
+#### F-ARC-09 Remove archived recordings from device
+- **Purpose:** free space on the Note after recordings have been imported.
+- **Inputs:** `Archive`, `DeviceInfo`, `DeviceRecording[]`.
+- **Outputs:** `DeviceClearReport` (`removed`, `kept_unarchived`, `failed`).
+- **Rules:**
+  - delete a device file only when the catalog still has that id
+  - require the local `source.asr` copy
+  - require the device SHA-256 to match the archived hash
+  - leave unarchived recordings on the device
+  - never delete the local archive copy
+- **Composes:** F-DEV-05, F-AUD-03, F-ARC-04
+- **Impl:** `Archive::remove_archived_from_device`
 
 ### 3.4 Speech
 
 #### F-SPH-01 Setup speech environment
-- **Purpose:** create the local speech home, write helper files, create a venv, install requirements.
-- **Inputs:** optional `PLAUD_SPEECH_HOME`, `PLAUD_SPEECH_PYTHON`.
+- **Purpose:** create the local speech home and vendor already-downloaded Whisper models.
+- **Inputs:** optional `PLAUD_SPEECH_HOME`, `PLAUD_MODEL_DIR`.
 - **Outputs:** speech home path.
-- **Rules:** prefer `uv` + Python 3.12 when available.
+- **Rules:** require `ffmpeg`; hardlink or copy local CTranslate2 models; do not create a Python environment.
 - **Impl:** `speech::setup_speech`
 
 #### F-SPH-02 Ensure speech ready
-- **Purpose:** require an installed venv and refresh `transcribe.py`.
-- **Errors:** speech tools missing; user must run setup.
+- **Purpose:** require `ffmpeg` and refresh vendored local models when they are already on disk.
+- **Errors:** `ffmpeg` missing.
 - **Impl:** `speech::ensure_speech_ready`
 
 #### F-SPH-03 Transcribe archived recording
@@ -207,37 +240,55 @@ Each function lists: purpose, inputs, outputs, rules, and implementation.
 - **Rules:**
   - requires F-SPH-02
   - if `transcript.json` exists and `force` is false, return the existing transcript and do not rewrite the memo
-  - otherwise run the Python helper on `audio.ogg`
-  - write `transcript.json` and `transcript.md`
+  - otherwise transcribe `audio.ogg` in process
+  - write `transcript.json` (including word timestamps) and `transcript.md`
   - fill memo summary if empty, notes if empty, people if empty
 - **Impl:** `speech::transcribe_archived`
 
 #### F-SPH-04 Convert audio
-- **Purpose:** convert archive audio to 16 kHz mono WAV with loudness normalization.
-- **Impl:** `speech/transcribe.py::convert_to_wav`
+- **Purpose:** convert archive audio to 16 kHz mono WAV.
+- **Impl:** `speech_engine::convert_to_wav`
 
 #### F-SPH-05 Whisper decode
-- **Purpose:** transcribe WAV with faster-whisper, word timestamps, language auto-detect unless hinted.
-- **Rules:** prefer CUDA; fall back to CPU if CUDA libraries fail.
-- **Impl:** `transcribe.py::transcribe_whisper`
+- **Purpose:** transcribe WAV with the in-process CTranslate2 Whisper runtime, word timestamps, language hint or locale fallback.
+- **Rules:** prefer CUDA when the runtime was built with it; fall back to CPU if CUDA is unavailable.
+- **Impl:** `speech_engine::transcribe_samples`
 
 #### F-SPH-06 Cluster speakers
 - **Purpose:** label words as `Speaker 1`, `Speaker 2`, …
-- **Rules:** sliding-window speaker embeddings, cosine clustering; if the speaker model is unavailable, keep one speaker.
-- **Impl:** `transcribe.py::diarize_words`
+- **Rules:** sliding-window spectral embeddings, cosine clustering; if too few voiced windows exist, keep one speaker.
+- **Impl:** `speech_engine::diarize_words`
 
 #### F-SPH-07 Write resume
 - **Purpose:** ask local Ollama for a short resume in the transcript language.
 - **Inputs:** transcript text, `PLAUD_OLLAMA_MODEL` default `qwen3.5:4b`.
-- **Impl:** `transcribe.py::summarize_with_ollama`
+- **Impl:** `speech_engine::summarize_with_ollama`
 
 #### F-SPH-08 Apply transcript to memo
 - **Purpose:** copy speech results into empty memo fields only.
 - **Impl:** `speech::apply_transcript_to_memo`
 
+#### F-SPH-09 Normalize transcript
+- **Purpose:** keep word timings, sentence text, speakers, and dialogue text consistent.
+- **Inputs:** `Transcript`.
+- **Rules:** if `words` is missing, interpolate timings from each sentence; rebuild `text` from segments.
+- **Impl:** `Transcript::normalize`
+
+#### F-SPH-10 Save edited transcript
+- **Purpose:** persist a corrected transcript into the archive.
+- **Inputs:** archive id, edited `Transcript`.
+- **Outputs:** `transcript.json` and timed `transcript.md`.
+- **Impl:** `speech::save_transcript`
+
+#### F-SPH-11 Consolidate transcript into memo
+- **Purpose:** archive the cleaned dialogue as the memo notes.
+- **Inputs:** archive id, edited `Transcript`.
+- **Rules:** save the transcript first; copy dialogue into notes; fill people if empty; move `inbox` to `reviewed`.
+- **Impl:** `speech::consolidate_transcript_into_memo`
+
 ### 3.5 CLI
 
-Global inputs: `--archive`, `--device`. No subcommand means F-GUI-01.
+Global inputs: `--archive`, `--data-dir`, `--transcripts`, `--device`, `--mcp`. No subcommand means F-GUI-01. `--mcp` starts the embedded GUI debug MCP server and skips the other commands.
 
 | ID | Command | Composes |
 | --- | --- | --- |
@@ -250,6 +301,10 @@ Global inputs: `--archive`, `--device`. No subcommand means F-GUI-01.
 | F-CLI-07 | `speech setup` | F-SPH-01 |
 | F-CLI-08 | `transcribe [id] [--all]` | F-ARC-01, F-SPH-03 |
 | F-CLI-09 | `gui` | F-GUI-01 |
+| F-CLI-10 | `transcript <id>` | F-ARC-05, F-SPH-09 |
+| F-CLI-11 | `prefs` / `prefs set` | F-PREF-01, F-PREF-02 |
+| F-CLI-12 | `clear [--id] --yes` | F-DEV-04, F-ARC-09 |
+| F-CLI-13 | `--mcp` | GUI debug socket |
 
 ### 3.6 GUI
 
@@ -266,7 +321,7 @@ Global inputs: `--archive`, `--device`. No subcommand means F-GUI-01.
 - **Composes:** F-ARC-02
 
 #### F-GUI-04 Play audio
-- **Purpose:** open `audio.ogg` with `xdg-open`.
+- **Purpose:** play the full `audio.ogg` through F-AUD-05.
 - **Rule:** recording must already be archived.
 
 #### F-GUI-05 Transcribe selected
@@ -281,6 +336,36 @@ Global inputs: `--archive`, `--device`. No subcommand means F-GUI-01.
 - **Purpose:** filter device list or archive list.
 - **Device filter:** id, kind, default title.
 - **Archive filter:** F-ARC-06.
+
+#### F-GUI-08 Master transcript
+- **Purpose:** show timed sentences and words, edit speaker and text, play the original time frame, save, and consolidate.
+- **Composes:** F-SPH-09, F-SPH-10, F-SPH-11, F-AUD-05
+- **Rule:** available after the recording is archived and `transcript.json` exists.
+
+#### F-GUI-09 Play transcript clip
+- **Purpose:** play the original audio for one sentence or one word.
+- **Composes:** F-AUD-05
+
+#### F-GUI-10 Preferences
+- **Purpose:** show and save folders for local data, archives, and transcriptions.
+- **Composes:** F-PREF-01, F-PREF-02, F-ARC-01
+- **Rule:** existing files stay in their current folders; later imports and transcripts use the saved paths.
+
+#### F-GUI-11 Clear archived recordings from device
+- **Purpose:** delete imported notes and calls from the USB volume so the Note can record again.
+- **Composes:** F-ARC-09
+- **Rule:** confirmation is required; unarchived recordings stay on the device; local archive copies stay on the computer.
+
+### 3.7 Preferences
+
+#### F-PREF-01 Load preferences
+- **Purpose:** read saved folders, or fall back to defaults.
+- **Outputs:** `Preferences` (`data_dir`, `archive_dir`, optional `transcripts_dir`).
+- **Impl:** `Preferences::load`, `Preferences::effective`
+
+#### F-PREF-02 Save preferences
+- **Purpose:** persist the chosen folders.
+- **Impl:** `Preferences::save`
 
 ## 4. Composition
 
@@ -300,7 +385,12 @@ F-DEV-01/02 Discover or open volume
          -> F-SPH-06 Cluster speakers
          -> F-SPH-07 Write resume
          -> F-SPH-08 Apply transcript to memo
+    -> F-GUI-08 Master transcript
+         -> F-GUI-09 Play sentence or word clip
+         -> F-SPH-10 Save edited transcript
+         -> F-SPH-11 Consolidate transcript into memo
     -> F-GUI-04 Play / F-CLI-06 or F-GUI-06 Edit memo
+    -> F-ARC-09 Remove archived recordings from device
 ```
 
 Decode-only path:
@@ -313,12 +403,13 @@ F-AUD-03 -> F-AUD-04
 
 1. USB `.ASR` dumps are the only accepted device audio. `PLAUD.AI` files are left untouched.
 2. Import is idempotent by id and by SHA-256.
-3. Archive writes stay under the chosen archive root.
-4. Speech is local. Setup may download models and Python packages; transcription does not upload audio.
-5. Transcript application never overwrites a non-empty summary, notes, or people list.
+3. Archive writes stay under the chosen archive root, except transcripts when a separate transcriptions folder is configured. Speech tools stay under the chosen local data folder.
+4. Speech is local. Setup vendors models already on disk; transcription does not upload audio.
+5. Automatic transcript application never overwrites a non-empty summary, notes, or people list. Explicit consolidation writes the cleaned dialogue into notes.
 6. Re-running transcribe without `--force` reuses `transcript.json` and does not refresh the memo.
-7. GUI long work runs off the UI thread; the window stays busy until import or transcription finishes.
+7. GUI long work runs off the UI thread; the window stays busy until import, transcription, or device clear finishes.
 8. Serial numbers and recording content are operational data, not spec examples.
+9. Device deletion is allowed only for recordings that already have a matching local archive copy.
 
 ## 6. Surfaces to code map
 
@@ -327,10 +418,13 @@ F-AUD-03 -> F-AUD-04
 | Discover / list | `scan`, `list` | Refresh, On device | `discover_*`, `list_recordings` |
 | Decode | `decode` | Import path | `decode_asr_file`, `write_ogg_opus` |
 | Import | `import` | Import & decode, Import all | `Archive::import_recording` |
+| Clear device | `clear --yes` | Clear archived, Remove from device | `Archive::remove_archived_from_device` |
 | Search | `catalog --query` | search box | `matches_query` |
 | Memo | `memo` | Save memo | `Archive::update_memo` |
 | Speech setup | `speech setup` | none | `setup_speech` |
 | Transcribe | `transcribe` | Transcribe / Transcribe & resume | `transcribe_archived` |
+| Timed transcript | `transcript` | Transcript mastering | `load_archived_transcript`, `save_transcript` |
+| Preferences | `prefs`, `prefs set` | File → Preferences | `Preferences::load`, `Preferences::save` |
 
 ## 7. Modeling gaps
 
@@ -338,11 +432,10 @@ These are current limits, useful as the next function-model improvements:
 
 1. Import does not offer an automatic transcribe step.
 2. GUI transcription cannot choose model, language, diarization, or force.
-3. Speakers stay `Speaker N`; there is no rename-to-person function.
+3. Speakers can be edited on each sentence; there is no bulk rename of `Speaker N` to a person.
 4. Catalog search does not read `transcript.json` unless notes were filled.
-5. Playback is `xdg-open` only.
-6. Speech setup is CLI-only.
-7. There is no function to re-apply a transcript onto a memo after the user has edited it.
-8. Device discovery is filesystem-mount based and depends on firmware that still exposes USB storage.
+5. Speech setup is CLI-only.
+6. Device discovery is filesystem-mount based and depends on firmware that still exposes USB storage.
+7. Word timings on older transcripts are interpolated from sentence spans until the recording is transcribed again.
 
 When improving the product, add or split functions in this catalog first, then change CLI, GUI, and library to match.

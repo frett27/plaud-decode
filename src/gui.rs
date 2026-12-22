@@ -1,21 +1,23 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::Result;
 use eframe::egui::{self, Color32, RichText, ScrollArea, Vec2};
 use plaud_decode::archive::{format_duration, split_csv};
+use plaud_decode::debug::{self, DebugHub, FrameSample, GuiSnapshot};
 use plaud_decode::device::{discover_first, list_recordings, open_device};
 use plaud_decode::speech::{
     consolidate_transcript_into_memo, format_timestamp, load_archived_transcript, save_transcript,
     transcribe_archived, TranscribeOptions,
 };
 use plaud_decode::{
-    Archive, ArchivedRecording, ClipPlayer, DeviceInfo, DeviceRecording, Memo, MemoStatus,
-    RecordingKind, Transcript,
+    Archive, ArchivedRecording, ClipPlayer, DeviceClearReport, DeviceInfo, DeviceRecording, Memo,
+    MemoStatus, Preferences, RecordingKind, Transcript,
 };
 
-pub fn run(archive_root: PathBuf, device_path: Option<PathBuf>) -> Result<()> {
+pub fn run(device_path: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -23,12 +25,18 @@ pub fn run(archive_root: PathBuf, device_path: Option<PathBuf>) -> Result<()> {
             .with_title("Plaud Archive"),
         ..Default::default()
     };
+    let hub = DebugHub::new();
+    debug::start_server(hub.clone()).map_err(|err| anyhow::anyhow!("{err}"))?;
     eframe::run_native(
         "Plaud Archive",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(PlaudApp::new(archive_root, device_path)))
+            cc.egui_ctx.all_styles_mut(|style| {
+                style.spacing.scroll.floating = false;
+                style.spacing.scroll.bar_width = 10.0;
+            });
+            Ok(Box::new(PlaudApp::new(device_path, hub)))
         }),
     )
     .map_err(|err| anyhow::anyhow!("failed to start GUI: {err}"))
@@ -44,6 +52,7 @@ enum WorkerMsg {
     Imported(Box<std::result::Result<ArchivedRecording, String>>),
     ImportDone,
     Transcribed(Box<std::result::Result<ArchivedRecording, String>>),
+    Cleared(Box<std::result::Result<DeviceClearReport, String>>),
     Status(String),
 }
 
@@ -55,8 +64,33 @@ struct TranscriptDraft {
     query: String,
 }
 
+struct PrefsDraft {
+    data_dir: String,
+    archive_dir: String,
+    transcripts_with_archive: bool,
+    transcripts_dir: String,
+}
+
+impl PrefsDraft {
+    fn from_preferences(prefs: &Preferences) -> Self {
+        Self {
+            data_dir: prefs.data_dir.display().to_string(),
+            archive_dir: prefs.archive_dir.display().to_string(),
+            transcripts_with_archive: prefs.transcripts_dir.is_none(),
+            transcripts_dir: prefs
+                .transcripts_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| prefs.archive_dir.join("transcripts").display().to_string()),
+        }
+    }
+}
+
 struct PlaudApp {
     archive: Archive,
+    prefs: Preferences,
+    prefs_open: bool,
+    prefs_draft: PrefsDraft,
     device_path: Option<PathBuf>,
     device: Option<DeviceInfo>,
     device_recordings: Vec<DeviceRecording>,
@@ -70,8 +104,12 @@ struct PlaudApp {
     player: ClipPlayer,
     status: String,
     busy: bool,
+    confirm_clear: Option<Vec<String>>,
     worker_tx: Sender<WorkerMsg>,
     worker_rx: Receiver<WorkerMsg>,
+    debug: DebugHub,
+    frame_index: u64,
+    last_frame_at: Instant,
 }
 
 #[derive(Clone)]
@@ -100,13 +138,15 @@ impl Default for MemoDraft {
 }
 
 impl PlaudApp {
-    fn new(archive_root: PathBuf, device_path: Option<PathBuf>) -> Self {
+    fn new(device_path: Option<PathBuf>, debug: DebugHub) -> Self {
         let (worker_tx, worker_rx) = mpsc::channel();
-        let archive = Archive::open(&archive_root).unwrap_or_else(|_| Archive {
-            root: archive_root.clone(),
-        });
+        let prefs = Preferences::effective();
+        let archive = open_archive_from_prefs(&prefs);
         let mut app = Self {
             archive,
+            prefs_draft: PrefsDraft::from_preferences(&prefs),
+            prefs,
+            prefs_open: false,
             device_path,
             device: None,
             device_recordings: Vec::new(),
@@ -120,11 +160,99 @@ impl PlaudApp {
             player: ClipPlayer::default(),
             status: "Ready".into(),
             busy: false,
+            confirm_clear: None,
             worker_tx,
             worker_rx,
+            debug,
+            frame_index: 0,
+            last_frame_at: Instant::now(),
         };
         app.refresh();
         app
+    }
+
+    fn poll_debug(&mut self, ctx: &egui::Context) {
+        let wake_ctx = ctx.clone();
+        self.debug.set_waker(move || wake_ctx.request_repaint());
+        if !self.debug.take_screenshot_request() {
+            return;
+        }
+        let hub = self.debug.clone();
+        ctx.request_screenshot(move |image| match encode_png(&image) {
+            Ok(png) => hub.store_screenshot(png),
+            Err(err) => hub.store_screenshot_error(err),
+        });
+        ctx.request_repaint();
+    }
+
+    fn debug_overlay(&self, ctx: &egui::Context) {
+        if !self.debug.overlay_enabled() {
+            return;
+        }
+        let summary = self.debug.summary();
+        egui::Area::new(egui::Id::NULL.with("plaud-debug-overlay"))
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 48.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(format!("FPS {:.1}", summary.fps_now));
+                    ui.label(format!(
+                        "avg {:.1}  min {:.1}",
+                        summary.fps_avg, summary.fps_min
+                    ));
+                    ui.label(format!(
+                        "frame {:.1} ms  p95 {:.1} ms",
+                        summary.frame_ms_avg, summary.frame_ms_p95
+                    ));
+                    ui.label(format!(
+                        "ui {:.1} ms  max {:.1} ms",
+                        summary.ui_ms_avg, summary.ui_ms_max
+                    ));
+                    ui.label(format!("slow frames {}", summary.slow_frames));
+                });
+            });
+    }
+
+    fn finish_frame(&mut self, ctx: &egui::Context, ui_started: Instant) {
+        let now = Instant::now();
+        let frame_ms = now.duration_since(self.last_frame_at).as_secs_f32() * 1000.0;
+        let ui_ms = now.duration_since(ui_started).as_secs_f32() * 1000.0;
+        self.last_frame_at = now;
+        self.frame_index += 1;
+        let fps = if frame_ms > 0.0 {
+            1000.0 / frame_ms
+        } else {
+            0.0
+        };
+        let predicted_dt_ms = ctx.input(|input| input.predicted_dt) * 1000.0;
+        self.debug.record_frame(FrameSample {
+            frame: self.frame_index,
+            unix_ms: debug::now_unix_ms(),
+            frame_ms,
+            ui_ms,
+            fps,
+            predicted_dt_ms,
+        });
+        let rect = ctx.input(|input| input.viewport_rect());
+        self.debug.publish_snapshot(GuiSnapshot {
+            status: self.status.clone(),
+            busy: self.busy,
+            tab: match self.tab {
+                SourceTab::Device => "device".into(),
+                SourceTab::Archive => "archive".into(),
+            },
+            query: self.query.clone(),
+            selected_device: self.selected_device.clone(),
+            selected_archive: self.selected_archive.clone(),
+            device_online: self.device.is_some(),
+            device_model: self.device.as_ref().map(|device| device.model.clone()),
+            device_firmware: self.device.as_ref().map(|device| device.firmware.clone()),
+            device_recordings: self.device_recordings.len(),
+            catalog_len: self.catalog.len(),
+            prefs_open: self.prefs_open,
+            overlay: self.debug.overlay_enabled(),
+            window: [rect.width(), rect.height()],
+            pixels_per_point: ctx.pixels_per_point(),
+        });
     }
 
     fn refresh(&mut self) {
@@ -144,7 +272,7 @@ impl PlaudApp {
                 Ok(recordings) => {
                     self.status = format!(
                         "Device {} · {} recordings · archive {}",
-                        info.serial,
+                        info.model,
                         recordings.len(),
                         self.archive.root.display()
                     );
@@ -200,6 +328,22 @@ impl PlaudApp {
                             self.refresh();
                         }
                         Err(err) => self.status = format!("transcription failed: {err}"),
+                    }
+                }
+                WorkerMsg::Cleared(result) => {
+                    self.busy = false;
+                    match *result {
+                        Ok(report) => {
+                            self.status = report.summary();
+                            if let Some(selected) = &self.selected_device {
+                                if report.removed.iter().any(|id| id == selected) {
+                                    self.selected_device = None;
+                                }
+                            }
+                            self.refresh();
+                            self.tab = SourceTab::Device;
+                        }
+                        Err(err) => self.status = format!("could not clear device: {err}"),
                     }
                 }
                 WorkerMsg::Status(text) => self.status = text,
@@ -273,9 +417,10 @@ impl PlaudApp {
         self.busy = true;
         self.status = format!("Importing {} recording(s)…", recordings.len());
         let archive_root = self.archive.root.clone();
+        let transcripts_root = self.archive.transcripts_root.clone();
         let tx = self.worker_tx.clone();
         thread::spawn(move || {
-            let archive = match Archive::open(&archive_root) {
+            let archive = match Archive::open_configured(&archive_root, transcripts_root) {
                 Ok(archive) => archive,
                 Err(err) => {
                     let _ = tx.send(WorkerMsg::Imported(Box::new(Err(err.to_string()))));
@@ -300,6 +445,124 @@ impl PlaudApp {
             }
             let _ = tx.send(WorkerMsg::ImportDone);
         });
+    }
+
+    fn archived_device_ids(&self) -> Vec<String> {
+        self.device_recordings
+            .iter()
+            .filter(|recording| self.archived_by_id(&recording.id).is_some())
+            .map(|recording| recording.id.clone())
+            .collect()
+    }
+
+    fn request_clear(&mut self, ids: Vec<String>) {
+        if self.device.is_none() {
+            self.status = "Connect the Plaud Note over USB first. USB file access needs Note firmware earlier than V2.1 and Access via USB in the Plaud App.".into();
+            return;
+        }
+        let archived: Vec<_> = ids
+            .into_iter()
+            .filter(|id| self.archived_by_id(id).is_some())
+            .collect();
+        if archived.is_empty() {
+            self.status = "Import recordings before removing them from the device".into();
+            return;
+        }
+        self.confirm_clear = Some(archived);
+    }
+
+    fn clear_confirmed(&mut self) {
+        let Some(ids) = self.confirm_clear.take() else {
+            return;
+        };
+        let Some(device) = self.device.clone() else {
+            self.status = "Connect the Plaud Note over USB first.".into();
+            return;
+        };
+        let recordings: Vec<_> = self
+            .device_recordings
+            .iter()
+            .filter(|recording| ids.iter().any(|id| id == &recording.id))
+            .cloned()
+            .collect();
+        if recordings.is_empty() {
+            self.status = "Nothing selected to remove from the device".into();
+            return;
+        }
+        self.busy = true;
+        self.status = format!(
+            "Removing {} archived recording(s) from the device…",
+            recordings.len()
+        );
+        let archive_root = self.archive.root.clone();
+        let transcripts_root = self.archive.transcripts_root.clone();
+        let tx = self.worker_tx.clone();
+        thread::spawn(move || {
+            let archive = match Archive::open_configured(&archive_root, transcripts_root) {
+                Ok(archive) => archive,
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Cleared(Box::new(Err(err.to_string()))));
+                    return;
+                }
+            };
+            match archive.remove_archived_from_device(&device, &recordings) {
+                Ok(report) => {
+                    let _ = tx.send(WorkerMsg::Cleared(Box::new(Ok(report))));
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Cleared(Box::new(Err(err.to_string()))));
+                }
+            }
+        });
+    }
+
+    fn confirm_clear_window(&mut self, ctx: &egui::Context) {
+        let Some(ids) = self.confirm_clear.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let unarchived = self
+            .device_recordings
+            .iter()
+            .filter(|recording| self.archived_by_id(&recording.id).is_none())
+            .count();
+        egui::Window::new("Remove archived recordings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete {} archived recording(s) from the Plaud Note?",
+                    ids.len()
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    "Local archive copies stay on this computer. The Note can then record new notes and calls.",
+                );
+                if unarchived > 0 {
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "{unarchived} unarchived recording(s) will stay on the device."
+                    ));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Remove from device").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.clear_confirmed();
+        } else if cancel || !open {
+            self.confirm_clear = None;
+        }
     }
 
     fn save_memo(&mut self) {
@@ -333,10 +596,11 @@ impl PlaudApp {
         self.busy = true;
         self.status = format!("Transcribing {}…", archived.memo.title);
         let archive_root = self.archive.root.clone();
+        let transcripts_root = self.archive.transcripts_root.clone();
         let id = archived.id.clone();
         let tx = self.worker_tx.clone();
         thread::spawn(move || {
-            let archive = match Archive::open(&archive_root) {
+            let archive = match Archive::open_configured(&archive_root, transcripts_root) {
                 Ok(archive) => archive,
                 Err(err) => {
                     let _ = tx.send(WorkerMsg::Transcribed(Box::new(Err(err.to_string()))));
@@ -478,6 +742,132 @@ impl PlaudApp {
             Err(err) => self.status = format!("consolidate failed: {err}"),
         }
     }
+
+    fn open_preferences(&mut self) {
+        self.prefs_draft = PrefsDraft::from_preferences(&self.prefs);
+        self.prefs_open = true;
+    }
+
+    fn apply_preferences(&mut self) {
+        let data_dir = PathBuf::from(self.prefs_draft.data_dir.trim());
+        let archive_dir = PathBuf::from(self.prefs_draft.archive_dir.trim());
+        if data_dir.as_os_str().is_empty() || archive_dir.as_os_str().is_empty() {
+            self.status = "Local data and archive folders are required".into();
+            return;
+        }
+        let transcripts_dir = if self.prefs_draft.transcripts_with_archive {
+            None
+        } else {
+            let path = PathBuf::from(self.prefs_draft.transcripts_dir.trim());
+            if path.as_os_str().is_empty() {
+                self.status =
+                    "Choose a transcriptions folder, or keep them with the archive".into();
+                return;
+            }
+            Some(path)
+        };
+        let prefs = Preferences {
+            data_dir,
+            archive_dir,
+            transcripts_dir,
+        };
+        if let Err(err) = prefs.save() {
+            self.status = format!("could not save preferences: {err}");
+            return;
+        }
+        Preferences::set_runtime_overrides(
+            Some(prefs.data_dir.clone()),
+            Some(prefs.archive_dir.clone()),
+            Some(prefs.transcripts_dir.clone()),
+        );
+        self.archive = open_archive_from_prefs(&prefs);
+        self.prefs = prefs;
+        self.selected_archive = None;
+        self.transcript = None;
+        self.prefs_open = false;
+        self.refresh();
+        self.status = format!(
+            "Preferences saved · archive {} · transcriptions {}",
+            self.prefs.archive_dir.display(),
+            self.prefs.transcripts_label()
+        );
+    }
+
+    fn preferences_window(&mut self, ctx: &egui::Context) {
+        if !self.prefs_open {
+            return;
+        }
+        let mut open = self.prefs_open;
+        let mut save = false;
+        let mut cancel = false;
+        let mut reset = false;
+        egui::Window::new("Preferences")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                pane_scroll(ui, "preferences-scroll", |ui| {
+                ui.label("Choose where Plaud Decode keeps local data on this computer.");
+                ui.add_space(8.0);
+                folder_field(
+                    ui,
+                    "Local data",
+                    "Speech models and other application data.",
+                    &mut self.prefs_draft.data_dir,
+                );
+                ui.add_space(8.0);
+                folder_field(
+                    ui,
+                    "Archives",
+                    "Imported recordings, decoded audio, memos, and catalog.json.",
+                    &mut self.prefs_draft.archive_dir,
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Transcriptions").strong());
+                ui.label("Timed transcript.json and transcript.md files.");
+                ui.checkbox(
+                    &mut self.prefs_draft.transcripts_with_archive,
+                    "Store with each archived recording",
+                );
+                ui.add_enabled_ui(!self.prefs_draft.transcripts_with_archive, |ui| {
+                    folder_field(
+                        ui,
+                        "Transcriptions folder",
+                        "Each recording id gets its own folder under this path.",
+                        &mut self.prefs_draft.transcripts_dir,
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Existing files stay in their current folders. New imports and transcripts use the paths above.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Reset defaults").clicked() {
+                        reset = true;
+                    }
+                });
+                });
+            });
+        self.prefs_open = open && !cancel;
+        if reset {
+            self.prefs_draft = PrefsDraft::from_preferences(&Preferences::default());
+            self.prefs_open = true;
+        }
+        if save {
+            self.apply_preferences();
+        }
+    }
 }
 
 impl eframe::App for PlaudApp {
@@ -486,12 +876,39 @@ impl eframe::App for PlaudApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ui_started = Instant::now();
+        self.poll_debug(ui.ctx());
         self.poll_worker();
-        if self.busy || self.player.is_playing() {
+        if self.busy || self.player.is_playing() || self.debug.overlay_enabled() {
             ui.ctx().request_repaint();
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::F3)) {
+            self.debug.set_overlay(!self.debug.overlay_enabled());
         }
 
         egui::Panel::top("top").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Preferences…").clicked() {
+                        self.open_preferences();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.archived_device_ids().is_empty(),
+                            egui::Button::new("Clear archived from device…"),
+                        )
+                        .clicked()
+                    {
+                        let ids = self.archived_device_ids();
+                        self.request_clear(ids);
+                        ui.close();
+                    }
+                    if ui.button("Quit").clicked() {
+                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading("Plaud Archive");
@@ -515,13 +932,32 @@ impl eframe::App for PlaudApp {
                             .collect();
                         self.import_ids(ids);
                     }
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.archived_device_ids().is_empty(),
+                            egui::Button::new("Clear archived"),
+                        )
+                        .on_hover_text(
+                            "Remove archived notes and calls from the device so it can record again",
+                        )
+                        .clicked()
+                    {
+                        let ids = self.archived_device_ids();
+                        self.request_clear(ids);
+                    }
                     if ui.button("Refresh").clicked() {
                         self.refresh();
+                    }
+                    if ui.button("Preferences").clicked() {
+                        self.open_preferences();
                     }
                 });
             });
             ui.add_space(4.0);
         });
+
+        self.preferences_window(ui.ctx());
+        self.confirm_clear_window(ui.ctx());
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -556,19 +992,26 @@ impl eframe::App for PlaudApp {
             .resizable(true)
             .default_size(360.0)
             .show(ui, |ui| {
-                self.memo_panel(ui);
+                pane_scroll(ui, "memo-scroll", |ui| {
+                    self.memo_panel(ui);
+                });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.detail_panel(ui);
+            pane_scroll(ui, "detail-scroll", |ui| {
+                self.detail_panel(ui);
+            });
         });
+
+        self.debug_overlay(ui.ctx());
+        self.finish_frame(ui.ctx(), ui_started);
     }
 }
 
 impl PlaudApp {
     fn device_list(&mut self, ui: &mut egui::Ui) {
         let query = self.query.to_ascii_lowercase();
-        ScrollArea::vertical().show(ui, |ui| {
+        pane_scroll(ui, "device-list", |ui| {
             let rows: Vec<_> = self
                 .device_recordings
                 .iter()
@@ -614,7 +1057,7 @@ impl PlaudApp {
 
     fn archive_list(&mut self, ui: &mut egui::Ui) {
         let query = self.query.clone();
-        ScrollArea::vertical().show(ui, |ui| {
+        pane_scroll(ui, "archive-list", |ui| {
             let rows: Vec<_> = self
                 .catalog
                 .iter()
@@ -670,8 +1113,8 @@ impl PlaudApp {
                 ));
                 ui.label(format!("source {}", rec.source_path.display()));
                 ui.add_space(12.0);
+                let already = self.archived_by_id(&rec.id).is_some();
                 ui.horizontal(|ui| {
-                    let already = self.archived_by_id(&rec.id).is_some();
                     if ui
                         .add_enabled(!self.busy && !already, egui::Button::new("Import & decode"))
                         .clicked()
@@ -694,6 +1137,15 @@ impl PlaudApp {
                     {
                         self.selected_archive = Some(rec.id.clone());
                         self.transcribe_selected();
+                    }
+                    if ui
+                        .add_enabled(!self.busy && already, egui::Button::new("Remove from device"))
+                        .on_hover_text(
+                            "Delete this archived recording from the Plaud Note. The local copy stays.",
+                        )
+                        .clicked()
+                    {
+                        self.request_clear(vec![rec.id.clone()]);
                     }
                 });
                 already_archived_note(self, &rec.id, ui);
@@ -827,101 +1279,94 @@ impl PlaudApp {
                 .map(|(index, _)| index)
                 .collect();
 
-            ScrollArea::vertical()
-                .id_salt("transcript-master")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if visible.is_empty() {
-                        ui.label("No sentences match this search.");
-                    }
-                    for index in visible {
-                        let selected = draft.selected_segment == Some(index);
-                        let start = draft.transcript.segments[index].start;
-                        let end = draft.transcript.segments[index].end;
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        format!(
-                                            "{}  {} – {}",
-                                            index + 1,
-                                            format_timestamp(start),
-                                            format_timestamp(end)
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    draft.selected_segment = Some(index);
-                                }
-                                if ui.small_button("Play sentence").clicked() {
-                                    draft.selected_segment = Some(index);
-                                    play_clip = Some((start, end));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Speaker");
-                                let mut speaker = draft.transcript.segments[index].speaker.clone();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut speaker)
-                                            .desired_width(140.0)
-                                            .id_salt(("speaker", index)),
-                                    )
-                                    .changed()
-                                {
-                                    draft.transcript.set_segment_speaker(index, speaker);
-                                    draft.dirty = true;
-                                }
-                            });
-                            let mut text = draft.transcript.segments[index].text.clone();
+            ui.scope(|ui| {
+                if visible.is_empty() {
+                    ui.label("No sentences match this search.");
+                }
+                for index in visible {
+                    let selected = draft.selected_segment == Some(index);
+                    let start = draft.transcript.segments[index].start;
+                    let end = draft.transcript.segments[index].end;
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    format!(
+                                        "{}  {} – {}",
+                                        index + 1,
+                                        format_timestamp(start),
+                                        format_timestamp(end)
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                draft.selected_segment = Some(index);
+                            }
+                            if ui.small_button("Play sentence").clicked() {
+                                draft.selected_segment = Some(index);
+                                play_clip = Some((start, end));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Speaker");
+                            let mut speaker = draft.transcript.segments[index].speaker.clone();
                             if ui
                                 .add(
-                                    egui::TextEdit::multiline(&mut text)
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY)
-                                        .id_salt(("segment", index)),
+                                    egui::TextEdit::singleline(&mut speaker)
+                                        .desired_width(140.0)
+                                        .id_salt(("speaker", index)),
                                 )
                                 .changed()
                             {
-                                draft.transcript.set_segment_text(index, text);
+                                draft.transcript.set_segment_speaker(index, speaker);
                                 draft.dirty = true;
-                                draft.selected_segment = Some(index);
-                            }
-                            if selected {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("Words in this sentence").weak());
-                                ui.horizontal_wrapped(|ui| {
-                                    let word_indices =
-                                        draft.transcript.word_indices_for_segment(index);
-                                    if word_indices.is_empty() {
-                                        ui.label("No word timings for this sentence.");
-                                    }
-                                    for word_index in word_indices {
-                                        let word = &draft.transcript.words[word_index];
-                                        let label = format!(
-                                            "{}  {}",
-                                            word.text,
-                                            format_timestamp(word.start)
-                                        );
-                                        if ui
-                                            .small_button(label)
-                                            .on_hover_text(format!(
-                                                "Play {} – {}",
-                                                format_timestamp(word.start),
-                                                format_timestamp(word.end)
-                                            ))
-                                            .clicked()
-                                        {
-                                            play_clip = Some((word.start, word.end));
-                                        }
-                                    }
-                                });
                             }
                         });
-                        ui.add_space(6.0);
-                    }
-                });
+                        let mut text = draft.transcript.segments[index].text.clone();
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .id_salt(("segment", index)),
+                            )
+                            .changed()
+                        {
+                            draft.transcript.set_segment_text(index, text);
+                            draft.dirty = true;
+                            draft.selected_segment = Some(index);
+                        }
+                        if selected {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Words in this sentence").weak());
+                            ui.horizontal_wrapped(|ui| {
+                                let word_indices = draft.transcript.word_indices_for_segment(index);
+                                if word_indices.is_empty() {
+                                    ui.label("No word timings for this sentence.");
+                                }
+                                for word_index in word_indices {
+                                    let word = &draft.transcript.words[word_index];
+                                    let label =
+                                        format!("{}  {}", word.text, format_timestamp(word.start));
+                                    if ui
+                                        .small_button(label)
+                                        .on_hover_text(format!(
+                                            "Play {} – {}",
+                                            format_timestamp(word.start),
+                                            format_timestamp(word.end)
+                                        ))
+                                        .clicked()
+                                    {
+                                        play_clip = Some((word.start, word.end));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
         }
 
         if let Some((start, end)) = play_clip {
@@ -998,6 +1443,14 @@ impl PlaudApp {
     }
 }
 
+fn pane_scroll(ui: &mut egui::Ui, id: &'static str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, add_contents);
+}
+
 fn kind_chip(ui: &mut egui::Ui, kind: RecordingKind) {
     let (text, color) = match kind {
         RecordingKind::Note => ("NOTE", Color32::from_rgb(90, 160, 220)),
@@ -1010,4 +1463,57 @@ fn already_archived_note(app: &PlaudApp, id: &str, ui: &mut egui::Ui) {
     if app.archived_by_id(id).is_some() {
         ui.label("This recording is already in the personal archive.");
     }
+}
+
+fn open_archive_from_prefs(prefs: &Preferences) -> Archive {
+    Archive::open_configured(prefs.archive_dir.clone(), prefs.transcripts_dir.clone())
+        .unwrap_or_else(|_| Archive {
+            root: prefs.archive_dir.clone(),
+            transcripts_root: prefs.transcripts_dir.clone(),
+        })
+}
+
+fn folder_field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) {
+    ui.label(RichText::new(label).strong());
+    ui.label(RichText::new(hint).weak());
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - 88.0));
+        if ui.button("Browse…").clicked() {
+            if let Some(path) = pick_folder(value) {
+                *value = path.display().to_string();
+            }
+        }
+    });
+}
+
+fn encode_png(image: &egui::ColorImage) -> Result<debug::ScreenshotPng, String> {
+    let [width, height] = image.resolution();
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
+        writer
+            .write_image_data(image.as_raw())
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(debug::ScreenshotPng {
+        width,
+        height,
+        png_base64: debug::encode_base64(&bytes),
+    })
+}
+
+fn pick_folder(current: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("Choose folder");
+    let current_path = Path::new(current);
+    if current_path.is_dir() {
+        dialog = dialog.set_directory(current_path);
+    } else if let Some(parent) = current_path.parent() {
+        if parent.is_dir() {
+            dialog = dialog.set_directory(parent);
+        }
+    }
+    dialog.pick_folder()
 }

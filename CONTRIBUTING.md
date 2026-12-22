@@ -23,6 +23,8 @@ cargo run -- --help
 cargo run -- gui
 cargo run -- speech setup
 cargo run -- transcribe --help
+cargo run -- transcript --help
+cargo run -- --mcp
 ```
 
 CLI-only build:

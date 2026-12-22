@@ -4,7 +4,10 @@
   "purpose": "Local USB Plaud Note archive with decode, memo, transcription, speakers, and resume",
   "defaults": {
     "archive": "~/Documents/PlaudArchive",
+    "data_dir": "~/.local/share/plaud-decode",
     "speech_home": "~/.local/share/plaud-decode/speech",
+    "transcripts": "with each archived recording",
+    "preferences": "~/.config/plaud-decode/preferences.json",
     "whisper_model": "small",
     "ollama_model": "qwen3.5:4b"
   },
@@ -17,7 +20,9 @@
     "ArchivedRecording",
     "Memo",
     "Transcript",
-    "TranscriptSegment"
+    "TranscriptSegment",
+    "TranscriptWord",
+    "Preferences"
   ],
   "functions": [
     {
@@ -54,6 +59,15 @@
       "impl": "device::list_recordings"
     },
     {
+      "id": "F-DEV-05",
+      "name": "Delete recording from volume",
+      "layer": "device",
+      "inputs": ["DeviceInfo", "DeviceRecording"],
+      "outputs": ["file removed"],
+      "errors": ["UnsafeDevicePath"],
+      "impl": "device::delete_recording"
+    },
+    {
       "id": "F-AUD-01",
       "name": "Detect container",
       "layer": "audio",
@@ -86,6 +100,14 @@
       "inputs": ["AsrAudio", "output path"],
       "outputs": ["audio.ogg"],
       "impl": "ogg::write_ogg_opus"
+    },
+    {
+      "id": "F-AUD-05",
+      "name": "Play time range",
+      "layer": "audio",
+      "inputs": ["audio path", "optional start", "optional end"],
+      "outputs": ["playback process"],
+      "impl": "playback::ClipPlayer"
     },
     {
       "id": "F-ARC-01",
@@ -156,6 +178,38 @@
       "impl": "Archive::audio_path"
     },
     {
+      "id": "F-ARC-09",
+      "name": "Remove archived recordings from device",
+      "layer": "archive",
+      "inputs": ["Archive", "DeviceInfo", "DeviceRecording[]"],
+      "outputs": ["DeviceClearReport"],
+      "rules": [
+        "delete only catalogued ids",
+        "require local source.asr",
+        "require matching sha256",
+        "keep unarchived device files",
+        "keep local archive copies"
+      ],
+      "composes": ["F-DEV-05", "F-AUD-03", "F-ARC-04"],
+      "impl": "Archive::remove_archived_from_device"
+    },
+    {
+      "id": "F-PREF-01",
+      "name": "Load preferences",
+      "layer": "prefs",
+      "inputs": ["preferences.json", "CLI overrides"],
+      "outputs": ["Preferences"],
+      "impl": "Preferences::effective"
+    },
+    {
+      "id": "F-PREF-02",
+      "name": "Save preferences",
+      "layer": "prefs",
+      "inputs": ["data_dir", "archive_dir", "transcripts_dir"],
+      "outputs": ["preferences.json"],
+      "impl": "Preferences::save"
+    },
+    {
       "id": "F-SPH-01",
       "name": "Setup speech environment",
       "layer": "speech",
@@ -186,7 +240,7 @@
       "layer": "speech",
       "inputs": ["audio.ogg"],
       "outputs": ["16 kHz wav"],
-      "impl": "speech/transcribe.py::convert_to_wav"
+      "impl": "speech_engine::convert_to_wav"
     },
     {
       "id": "F-SPH-05",
@@ -194,7 +248,7 @@
       "layer": "speech",
       "inputs": ["wav", "model", "language"],
       "outputs": ["words[]", "language"],
-      "impl": "speech/transcribe.py::transcribe_whisper"
+      "impl": "speech_engine::transcribe_samples"
     },
     {
       "id": "F-SPH-06",
@@ -202,7 +256,7 @@
       "layer": "speech",
       "inputs": ["wav", "words[]"],
       "outputs": ["segments[]", "speakers[]"],
-      "impl": "speech/transcribe.py::diarize_words"
+      "impl": "speech_engine::diarize_words"
     },
     {
       "id": "F-SPH-07",
@@ -210,7 +264,7 @@
       "layer": "speech",
       "inputs": ["transcript text", "ollama model"],
       "outputs": ["summary"],
-      "impl": "speech/transcribe.py::summarize_with_ollama"
+      "impl": "speech_engine::summarize_with_ollama"
     },
     {
       "id": "F-SPH-08",
@@ -220,6 +274,30 @@
       "outputs": ["ArchivedRecording"],
       "rules": ["fill empty summary, notes, people only"],
       "impl": "speech::apply_transcript_to_memo"
+    },
+    {
+      "id": "F-SPH-09",
+      "name": "Normalize transcript",
+      "layer": "speech",
+      "inputs": ["Transcript"],
+      "outputs": ["Transcript"],
+      "impl": "Transcript::normalize"
+    },
+    {
+      "id": "F-SPH-10",
+      "name": "Save edited transcript",
+      "layer": "speech",
+      "inputs": ["Archive", "id", "Transcript"],
+      "outputs": ["transcript.json", "transcript.md"],
+      "impl": "speech::save_transcript"
+    },
+    {
+      "id": "F-SPH-11",
+      "name": "Consolidate transcript into memo",
+      "layer": "speech",
+      "inputs": ["Archive", "id", "Transcript"],
+      "outputs": ["ArchivedRecording", "Transcript"],
+      "impl": "speech::consolidate_transcript_into_memo"
     },
     {
       "id": "F-CLI-01",
@@ -285,6 +363,34 @@
       "impl": "cli::run_gui"
     },
     {
+      "id": "F-CLI-10",
+      "name": "CLI transcript",
+      "layer": "cli",
+      "composes": ["F-ARC-05", "F-SPH-09"],
+      "impl": "cli::cmd_transcript"
+    },
+    {
+      "id": "F-CLI-11",
+      "name": "CLI prefs",
+      "layer": "cli",
+      "composes": ["F-PREF-01", "F-PREF-02"],
+      "impl": "cli::cmd_prefs"
+    },
+    {
+      "id": "F-CLI-12",
+      "name": "CLI clear",
+      "layer": "cli",
+      "composes": ["F-DEV-04", "F-ARC-09"],
+      "impl": "cli::cmd_clear"
+    },
+    {
+      "id": "F-CLI-13",
+      "name": "CLI embedded MCP",
+      "layer": "cli",
+      "composes": ["F-GUI-01"],
+      "impl": "mcp::run_stdio"
+    },
+    {
       "id": "F-GUI-01",
       "name": "Open desktop app",
       "layer": "gui",
@@ -331,6 +437,34 @@
       "layer": "gui",
       "composes": ["F-ARC-06"],
       "impl": "gui::PlaudApp device_list/archive_list"
+    },
+    {
+      "id": "F-GUI-08",
+      "name": "Master transcript",
+      "layer": "gui",
+      "composes": ["F-SPH-09", "F-SPH-10", "F-SPH-11", "F-AUD-05"],
+      "impl": "gui::PlaudApp::transcript_panel"
+    },
+    {
+      "id": "F-GUI-09",
+      "name": "Play transcript clip",
+      "layer": "gui",
+      "composes": ["F-AUD-05"],
+      "impl": "gui::PlaudApp::play_clip"
+    },
+    {
+      "id": "F-GUI-10",
+      "name": "Preferences",
+      "layer": "gui",
+      "composes": ["F-PREF-01", "F-PREF-02", "F-ARC-01"],
+      "impl": "gui::PlaudApp::preferences_window"
+    },
+    {
+      "id": "F-GUI-11",
+      "name": "Clear archived recordings from device",
+      "layer": "gui",
+      "composes": ["F-ARC-09"],
+      "impl": "gui::PlaudApp::clear_confirmed"
     }
   ],
   "pipeline": [
@@ -338,16 +472,15 @@
     "F-DEV-04",
     "F-ARC-02",
     "F-SPH-03",
+    "F-GUI-08",
     "F-ARC-07"
   ],
   "gaps": [
     "Import does not optionally transcribe",
     "GUI transcription uses default speech options only",
-    "Speakers cannot be renamed to people",
     "Catalog search ignores transcript files unless notes were filled",
-    "Playback uses xdg-open only",
     "Speech setup is CLI-only",
-    "Existing memos are not refreshed from a transcript",
-    "USB discovery depends on firmware that still mounts the Note"
+    "USB discovery depends on firmware that still mounts the Note",
+    "Older transcripts interpolate word timings until they are transcribed again"
   ]
 }

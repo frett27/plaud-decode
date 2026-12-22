@@ -30,6 +30,15 @@ pub enum Error {
     #[error("recording {0} is not in the archive")]
     NotArchived(String),
 
+    #[error("archive copy of {0} is missing; refusing to delete the device file")]
+    ArchiveCopyMissing(String),
+
+    #[error("device file for {0} does not match the archived copy")]
+    ArchiveMismatch(String),
+
+    #[error("refusing to delete a path outside the Plaud volume: {0}")]
+    UnsafeDevicePath(PathBuf),
+
     #[error("{0}")]
     Message(String),
 }

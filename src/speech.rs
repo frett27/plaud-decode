@@ -1,15 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{Archive, ArchivedRecording, Memo};
 use crate::error::{Error, Result};
-
-const TRANSCRIBE_PY: &str = include_str!("../speech/transcribe.py");
-const REQUIREMENTS: &str = include_str!("../speech/requirements.txt");
+use crate::prefs::Preferences;
+use crate::speech_engine;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TranscriptWord {
@@ -203,7 +200,7 @@ pub struct TranscribeOptions {
 impl Default for TranscribeOptions {
     fn default() -> Self {
         Self {
-            model: std::env::var("PLAUD_WHISPER_MODEL").unwrap_or_else(|_| "small".into()),
+            model: std::env::var("PLAUD_WHISPER_MODEL").unwrap_or_else(|_| "large-v3-turbo".into()),
             language: std::env::var("PLAUD_WHISPER_LANGUAGE").ok(),
             diarize: true,
             summarize: true,
@@ -216,166 +213,28 @@ pub fn speech_home() -> PathBuf {
     if let Ok(path) = std::env::var("PLAUD_SPEECH_HOME") {
         return PathBuf::from(path);
     }
-    if let Some(dirs) = ProjectDirs::from("ai", "plaud", "plaud-decode") {
-        return dirs.data_dir().join("speech");
-    }
-    PathBuf::from(".plaud-speech")
-}
-
-pub fn venv_python() -> PathBuf {
-    let unix = speech_home().join("venv/bin/python");
-    if unix.exists() {
-        return unix;
-    }
-    speech_home().join("venv/Scripts/python.exe")
+    Preferences::effective().speech_home()
 }
 
 pub fn setup_speech() -> Result<PathBuf> {
     let home = speech_home();
-    fs::create_dir_all(&home)?;
-    fs::write(home.join("transcribe.py"), TRANSCRIBE_PY)?;
-    fs::write(home.join("requirements.txt"), REQUIREMENTS)?;
-
-    let venv_dir = home.join("venv");
-    if !venv_python().exists() {
-        create_venv(&venv_dir)?;
-    }
-
-    let requirements = home.join("requirements.txt");
-    if command_exists("uv") {
-        let status = Command::new("uv")
-            .args([
-                "pip",
-                "install",
-                "--python",
-                venv_python().to_str().unwrap_or("python"),
-                "-r",
-                requirements.to_str().unwrap_or("requirements.txt"),
-            ])
-            .status()
-            .map_err(|err| Error::Message(format!("speech dependency install failed: {err}")))?;
-        if !status.success() {
-            return Err(Error::Message(
-                "could not install Whisper speech dependencies with uv".into(),
-            ));
-        }
-        return Ok(home);
-    }
-
-    let pip = venv_python();
-    let status = Command::new(&pip)
-        .args(["-m", "pip", "install", "--upgrade", "pip"])
-        .status()
-        .map_err(|err| Error::Message(format!("pip upgrade failed: {err}")))?;
-    if !status.success() {
-        return Err(Error::Message("pip upgrade failed".into()));
-    }
-
-    let status = Command::new(&pip)
-        .args([
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            requirements.to_str().unwrap_or("requirements.txt"),
-        ])
-        .status()
-        .map_err(|err| Error::Message(format!("speech dependency install failed: {err}")))?;
-    if !status.success() {
+    fs::create_dir_all(home.join("models"))?;
+    if !speech_engine::ffmpeg_available() {
         return Err(Error::Message(
-            "could not install Whisper speech dependencies".into(),
+            "ffmpeg is required to convert archive audio for transcription".into(),
+        ));
+    }
+    let vendored = speech_engine::vendor_local_models(&home.join("models"))?;
+    let project_models = PathBuf::from("speech/models");
+    if PathBuf::from("speech").is_dir() {
+        let _ = speech_engine::vendor_local_models(&project_models);
+    }
+    if vendored.is_empty() && speech_engine::resolve_model_dir("large-v3-turbo").is_err() {
+        return Err(Error::Message(
+            "no local Whisper model found; copy a CTranslate2 model into speech/models or the speech data directory".into(),
         ));
     }
     Ok(home)
-}
-
-fn create_venv(venv_dir: &Path) -> Result<()> {
-    if command_exists("uv") {
-        let status = Command::new("uv")
-            .args([
-                "venv",
-                "--python",
-                "3.12",
-                venv_dir.to_str().unwrap_or("venv"),
-            ])
-            .status()
-            .map_err(|err| Error::Message(format!("failed to create speech venv: {err}")))?;
-        if status.success() {
-            return Ok(());
-        }
-    }
-
-    let python = find_bootstrap_python()?;
-    let status = Command::new(&python)
-        .args(["-m", "venv", venv_dir.to_str().unwrap_or("venv")])
-        .status()
-        .map_err(|err| Error::Message(format!("failed to create speech venv: {err}")))?;
-    if !status.success() {
-        return Err(Error::Message(
-            "failed to create the speech virtualenv; install Python 3.12 and venv support".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn command_exists(name: &str) -> bool {
-    Command::new(name)
-        .arg("--version")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
-}
-
-fn apply_speech_library_path(command: &mut Command) {
-    let mut paths = Vec::new();
-    let site = speech_home().join("venv/lib");
-    if let Ok(pythons) = fs::read_dir(&site) {
-        for python in pythons.flatten() {
-            let nvidia = python.path().join("site-packages/nvidia");
-            if !nvidia.is_dir() {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&nvidia) {
-                for entry in entries.flatten() {
-                    let lib = entry.path().join("lib");
-                    if lib.is_dir() {
-                        paths.push(lib);
-                    }
-                    if let Ok(children) = fs::read_dir(entry.path()) {
-                        for child in children.flatten() {
-                            let nested = child.path().join("lib");
-                            if nested.is_dir() {
-                                paths.push(nested);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for extra in [
-        "/usr/local/lib/ollama/cuda_v12",
-        "/usr/local/cuda/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-    ] {
-        let path = PathBuf::from(extra);
-        if path.is_dir() {
-            paths.push(path);
-        }
-    }
-    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-        if !existing.is_empty() {
-            paths.push(PathBuf::from(existing));
-        }
-    }
-    if !paths.is_empty() {
-        let joined = paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":");
-        command.env("LD_LIBRARY_PATH", joined);
-    }
 }
 
 pub fn transcribe_archived(
@@ -386,11 +245,21 @@ pub fn transcribe_archived(
     ensure_speech_ready()?;
     let catalog = archive.load_catalog()?;
     let archived = archive.find(&catalog, id)?.clone();
-    let dir = archive.recording_dir_for(&archived);
-    let transcript_json = dir.join("transcript.json");
-    if transcript_json.exists() && !options.force {
-        let transcript = load_transcript(&transcript_json)?;
+    let existing_json = archive.transcript_json_path(&archived);
+    let previous_text = if existing_json.exists() {
+        load_transcript(&existing_json)
+            .ok()
+            .map(|transcript| transcript.text)
+    } else {
+        None
+    };
+    if existing_json.exists() && !options.force {
+        let transcript = load_transcript(&existing_json)?;
         return Ok((archived, transcript));
+    }
+    let transcript_json = archive.transcript_write_json_path(&archived);
+    if let Some(parent) = transcript_json.parent() {
+        fs::create_dir_all(parent)?;
     }
 
     let audio = archive.audio_path(&archived);
@@ -401,45 +270,27 @@ pub fn transcribe_archived(
         )));
     }
 
-    let script = speech_home().join("transcribe.py");
-    let mut command = Command::new(venv_python());
-    apply_speech_library_path(&mut command);
-    command
-        .arg(&script)
-        .arg("--audio")
-        .arg(&audio)
-        .arg("--out")
-        .arg(&transcript_json)
-        .arg("--model")
-        .arg(&options.model);
-    if let Some(language) = &options.language {
-        command.arg("--language").arg(language);
-    }
-    if !options.diarize {
-        command.arg("--no-diarize");
-    }
-    if options.summarize {
-        command.arg("--summarize");
-    }
-
-    let output = command
-        .output()
-        .map_err(|err| Error::Message(format!("failed to start transcription: {err}")))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.trim().is_empty() {
-        eprint!("{stderr}");
-    }
-    if !output.status.success() {
-        return Err(Error::Message(format!(
-            "transcription failed for {id}: {stderr}"
-        )));
-    }
-
-    let mut transcript = load_transcript(&transcript_json)?;
+    let mut transcript = speech_engine::transcribe_audio(
+        &audio,
+        &options.model,
+        options.language.as_deref(),
+        options.diarize,
+        options.summarize,
+    )?;
     transcript.normalize();
     write_transcript_json(&transcript_json, &transcript)?;
-    write_transcript_markdown(&dir, &archived, &transcript)?;
-    let updated = apply_transcript_to_memo(archive, &archived, &transcript)?;
+    write_transcript_markdown(
+        &archive.transcript_write_markdown_path(&archived),
+        &archived,
+        &transcript,
+    )?;
+    let updated = apply_transcript_to_memo(
+        archive,
+        &archived,
+        &transcript,
+        options.force,
+        previous_text.as_deref(),
+    )?;
     Ok((updated, transcript))
 }
 
@@ -469,9 +320,16 @@ pub fn save_transcript(
     let catalog = archive.load_catalog()?;
     let archived = archive.find(&catalog, id)?.clone();
     transcript.normalize();
-    let dir = archive.recording_dir_for(&archived);
-    write_transcript_json(&dir.join("transcript.json"), &transcript)?;
-    write_transcript_markdown(&dir, &archived, &transcript)?;
+    let json_path = archive.transcript_write_json_path(&archived);
+    if let Some(parent) = json_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_transcript_json(&json_path, &transcript)?;
+    write_transcript_markdown(
+        &archive.transcript_write_markdown_path(&archived),
+        &archived,
+        &transcript,
+    )?;
     Ok((archived, transcript))
 }
 
@@ -503,24 +361,34 @@ fn apply_transcript_to_memo(
     archive: &Archive,
     archived: &ArchivedRecording,
     transcript: &Transcript,
+    force: bool,
+    previous_text: Option<&str>,
 ) -> Result<ArchivedRecording> {
     let mut memo: Memo = archived.memo.clone();
-    if memo.summary.trim().is_empty() {
+    let notes_are_previous = previous_text
+        .map(|text| memo.notes.trim() == text.trim())
+        .unwrap_or(false);
+    if (force || memo.summary.trim().is_empty()) && transcript.summary.is_some() {
         if let Some(summary) = &transcript.summary {
             memo.summary = summary.clone();
         }
     }
-    if memo.notes.trim().is_empty() && !transcript.text.trim().is_empty() {
+    if force || memo.notes.trim().is_empty() || notes_are_previous {
         memo.notes = transcript.text.clone();
     }
-    if memo.people.is_empty() && !transcript.speakers.is_empty() {
+    let people_are_speakers = !memo.people.is_empty()
+        && memo
+            .people
+            .iter()
+            .all(|name| name.to_ascii_lowercase().starts_with("speaker "));
+    if (force || memo.people.is_empty() || people_are_speakers) && !transcript.speakers.is_empty() {
         memo.people = transcript.speakers.clone();
     }
     archive.update_memo(&archived.id, memo)
 }
 
 fn write_transcript_markdown(
-    dir: &Path,
+    path: &Path,
     archived: &ArchivedRecording,
     transcript: &Transcript,
 ) -> Result<()> {
@@ -551,37 +419,24 @@ fn write_transcript_markdown(
             ));
         }
     }
-    fs::write(dir.join("transcript.md"), body)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, body)?;
     Ok(())
 }
 
 fn ensure_speech_ready() -> Result<()> {
-    if venv_python().exists() && speech_home().join("transcribe.py").exists() {
-        fs::write(speech_home().join("transcribe.py"), TRANSCRIBE_PY)?;
-        return Ok(());
+    if !speech_engine::ffmpeg_available() {
+        return Err(Error::Message(
+            "ffmpeg is required to convert archive audio for transcription".into(),
+        ));
     }
-    Err(Error::Message(
-        "speech tools are not installed; run `plaud speech setup` first".into(),
-    ))
-}
-
-fn find_bootstrap_python() -> Result<PathBuf> {
-    if let Ok(explicit) = std::env::var("PLAUD_SPEECH_PYTHON") {
-        return Ok(PathBuf::from(explicit));
+    let _ = speech_engine::vendor_local_models(&speech_home().join("models"));
+    if PathBuf::from("speech").is_dir() {
+        let _ = speech_engine::vendor_local_models(&PathBuf::from("speech/models"));
     }
-    for candidate in ["python3.12", "python3.11", "python3", "python"] {
-        if Command::new(candidate)
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
-        {
-            return Ok(PathBuf::from(candidate));
-        }
-    }
-    Err(Error::Message(
-        "no Python interpreter found for speech setup".into(),
-    ))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -639,5 +494,73 @@ mod tests {
     fn formats_timestamps() {
         assert_eq!(format_timestamp(1.2), "0:01.200");
         assert_eq!(format_timestamp(3661.5), "1:01:01.500");
+    }
+
+    #[test]
+    fn save_and_consolidate_roundtrip() {
+        use crate::archive::{Catalog, Memo, MemoStatus};
+        use crate::device::RecordingKind;
+        use chrono::{TimeZone, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = Archive::open(tmp.path()).unwrap();
+        let archived = ArchivedRecording {
+            id: "42".into(),
+            kind: RecordingKind::Note,
+            started_at: Utc.with_ymd_and_hms(2026, 11, 10, 15, 40, 8).unwrap(),
+            duration_secs: 2.0,
+            frame_count: 100,
+            size_bytes: 8000,
+            sha256: "abc".into(),
+            source_name: "42.ASR".into(),
+            device_serial: "serial".into(),
+            relative_dir: "recordings/notes/2026/11/10/42".into(),
+            archived_at: Utc::now(),
+            memo: Memo {
+                title: "Call notes".into(),
+                tags: vec!["note".into()],
+                people: Vec::new(),
+                project: String::new(),
+                summary: String::new(),
+                notes: String::new(),
+                status: MemoStatus::Inbox,
+            },
+        };
+        let dir = archive.recording_dir_for(&archived);
+        fs::create_dir_all(&dir).unwrap();
+        archive
+            .save_catalog(&Catalog {
+                version: 1,
+                updated_at: Utc::now(),
+                recordings: vec![archived.clone()],
+            })
+            .unwrap();
+
+        let mut transcript = Transcript {
+            language: "en".into(),
+            model: "small".into(),
+            speakers: vec!["Speaker 1".into()],
+            words: Vec::new(),
+            segments: vec![TranscriptSegment {
+                start: 0.0,
+                end: 1.2,
+                text: "Hello there.".into(),
+                speaker: "Speaker 1".into(),
+            }],
+            text: String::new(),
+            summary: None,
+        };
+        transcript.set_segment_text(0, "Hello friend.".into());
+        let (_, saved) = save_transcript(&archive, "42", transcript).unwrap();
+        assert_eq!(saved.text, "Speaker 1: Hello friend.");
+        let loaded = load_archived_transcript(&archive, &archived)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.segments[0].text, "Hello friend.");
+        assert!(dir.join("transcript.md").exists());
+
+        let (updated, _) = consolidate_transcript_into_memo(&archive, "42", loaded).unwrap();
+        assert_eq!(updated.memo.notes, "Speaker 1: Hello friend.");
+        assert_eq!(updated.memo.status, MemoStatus::Reviewed);
     }
 }

@@ -162,6 +162,63 @@ pub fn list_recordings(device: &DeviceInfo) -> Result<Vec<DeviceRecording>> {
     Ok(recordings)
 }
 
+/// Delete one `.ASR` recording from the USB volume.
+///
+/// The path must sit under `NOTES/` or `CALLS/` on this mount. Empty date folders
+/// left behind are removed; `NOTES/`, `CALLS/`, and `MODEL.txt` stay in place.
+pub fn delete_recording(device: &DeviceInfo, recording: &DeviceRecording) -> Result<()> {
+    assert_device_asr_path(device, &recording.source_path)?;
+    fs::remove_file(&recording.source_path)?;
+    remove_empty_date_dir(device, recording.source_path.parent());
+    Ok(())
+}
+
+fn assert_device_asr_path(device: &DeviceInfo, path: &Path) -> Result<()> {
+    let mount = device.mount.canonicalize()?;
+    let canon = path
+        .canonicalize()
+        .map_err(|_| Error::UnsafeDevicePath(path.to_path_buf()))?;
+    if !canon.starts_with(&mount) {
+        return Err(Error::UnsafeDevicePath(path.to_path_buf()));
+    }
+    let relative = canon
+        .strip_prefix(&mount)
+        .map_err(|_| Error::UnsafeDevicePath(path.to_path_buf()))?;
+    let mut components = relative.components();
+    let Some(kind_dir) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return Err(Error::UnsafeDevicePath(path.to_path_buf()));
+    };
+    if RecordingKind::from_device_dir(kind_dir).is_none() {
+        return Err(Error::UnsafeDevicePath(path.to_path_buf()));
+    }
+    let ext = canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if ext != "ASR" || !canon.is_file() {
+        return Err(Error::UnsafeDevicePath(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn remove_empty_date_dir(device: &DeviceInfo, parent: Option<&Path>) {
+    let Some(parent) = parent else {
+        return;
+    };
+    let notes = device.mount.join("NOTES");
+    let calls = device.mount.join("CALLS");
+    if parent == notes || parent == calls || parent == device.mount {
+        return;
+    }
+    if parent
+        .parent()
+        .is_some_and(|grand| grand == notes || grand == calls)
+    {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 fn recording_from_path(path: &Path, kind: RecordingKind) -> Result<Option<DeviceRecording>> {
     let stem = match path.file_stem().and_then(|s| s.to_str()) {
         Some(stem) => stem,
@@ -267,5 +324,54 @@ mod tests {
         assert!(recordings
             .iter()
             .any(|r| r.kind == RecordingKind::Note || r.kind == RecordingKind::Call));
+    }
+
+    fn write_fake_volume(root: &Path) -> DeviceInfo {
+        fs::create_dir_all(root.join("NOTES").join("20261110")).unwrap();
+        fs::create_dir_all(root.join("CALLS").join("20261117")).unwrap();
+        fs::write(
+            root.join("MODEL.txt"),
+            "PLAUD NOTE V1.0\nSerial No.: TEST\n",
+        )
+        .unwrap();
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/sample.asr");
+        fs::copy(&sample, root.join("NOTES/20261110/1794325208.ASR")).unwrap();
+        fs::copy(&sample, root.join("CALLS/20261117/1794906455.ASR")).unwrap();
+        open_device(root).unwrap()
+    }
+
+    #[test]
+    fn deletes_asr_file_and_empty_date_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = write_fake_volume(tmp.path());
+        let recordings = list_recordings(&device).unwrap();
+        assert_eq!(recordings.len(), 2);
+        let note = recordings
+            .iter()
+            .find(|r| r.kind == RecordingKind::Note)
+            .unwrap();
+        delete_recording(&device, note).unwrap();
+        assert!(!note.source_path.exists());
+        assert!(!tmp.path().join("NOTES/20261110").exists());
+        assert!(tmp.path().join("NOTES").is_dir());
+        assert_eq!(list_recordings(&device).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_to_delete_outside_notes_or_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = write_fake_volume(tmp.path());
+        let outsider = DeviceRecording {
+            id: "1".into(),
+            kind: RecordingKind::Note,
+            started_at: Utc::now(),
+            source_path: tmp.path().join("MODEL.txt"),
+            size_bytes: 1,
+            frame_count: 0,
+            duration_secs: 0.0,
+        };
+        let err = delete_recording(&device, &outsider).unwrap_err();
+        assert!(matches!(err, Error::UnsafeDevicePath(_)));
+        assert!(tmp.path().join("MODEL.txt").is_file());
     }
 }

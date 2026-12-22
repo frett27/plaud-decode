@@ -47,10 +47,10 @@ If the laptop never shows a `PLAUD_NOTE` volume, check the firmware version in t
 
 | Surface | Role |
 | --- | --- |
-| CLI `plaud` | Scan the device, list recordings, decode one file, import, transcribe, search the catalog, edit memos |
-| Desktop GUI | Same workflow in a window: device library, archive, playback, transcription, memo editor |
+| CLI `plaud` | Scan the device, list recordings, decode one file, import, clear archived files from the Note, transcribe, show timed sentences, search the catalog, edit memos, and serve the GUI debug MCP with `--mcp` |
+| Desktop GUI | Same workflow in a window: device library, archive, playback, transcription mastering, memo editor, and a Preferences menu for local folders |
 | Archive on disk | `source.asr`, `audio.ogg`, `transcript.json`, `transcript.md`, `meta.json`, `memo.md`, plus `catalog.json` |
-| Speech | Local Whisper transcription, multi-speaker clustering, and an Ollama resume |
+| Speech | Local Whisper transcription, word timestamps, multi-speaker clustering, and an Ollama resume |
 
 Everything stays on your machine. The tools read the USB volume and write a folder you choose.
 
@@ -59,8 +59,8 @@ Everything stays on your machine. The tools read the USB volume and write a fold
 - A Plaud Note on firmware that still mounts as USB mass storage (Plaud documents USB file access for firmware earlier than V2.1, with **Access via USB** enabled in the Plaud App)
 - Rust 1.88 or later
 - Linux is the primary desktop target. Device discovery looks under `/run/media`, `/media`, `/mnt`, and `/Volumes`
-- GUI playback opens `audio.ogg` with `xdg-open`
-- Speech tools need Python 3.12, `ffmpeg`, and optionally a local [Ollama](https://ollama.com) model for resumes
+- GUI playback uses `ffplay` from FFmpeg so a sentence or word can play its original time frame; `mpv` or `vlc` also work
+- Speech transcription runs inside the Rust application. It needs `ffmpeg`, a local CTranslate2 Whisper model, and optionally a local [Ollama](https://ollama.com) model for resumes
 
 On Debian or Ubuntu, the GUI build needs:
 
@@ -85,6 +85,7 @@ Connect the Plaud Note over USB, then:
 ./target/release/plaud list
 ./target/release/plaud import
 ./target/release/plaud catalog
+./target/release/plaud clear --yes
 ./target/release/plaud gui
 ```
 
@@ -114,16 +115,22 @@ Install the local toolchain once:
 ./target/release/plaud speech setup
 ```
 
-This creates a virtualenv under the Plaud Decode data directory, installs Whisper (`faster-whisper`), and installs a speaker-embedding model. Audio stays on the machine.
+This checks `ffmpeg` and hardlinks any Whisper models already present in the Hugging Face cache into `speech/models/` and the speech data directory. Later transcription loads those local binaries inside the Rust application and does not download the same model again.
 
 Then transcribe an archived recording:
 
 ```bash
 ./target/release/plaud transcribe 1795635608
-./target/release/plaud transcribe --all --model small
+./target/release/plaud transcribe --all --model large-v3-turbo
 ```
 
-Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and Ollama writes a short resume into the memo when a local model is available. The default summary model is `qwen3.5:4b`; override it with `PLAUD_OLLAMA_MODEL`.
+Each run writes `transcript.json` and `transcript.md` next to `audio.ogg`. Whisper detects the language, stores word and sentence timestamps, speaker clustering labels `Speaker 1`, `Speaker 2`, and so on, and Ollama writes a short resume into the memo when a local model is available. The default summary model is `qwen3.5:4b`; override it with `PLAUD_OLLAMA_MODEL`.
+
+Show the timed sentences later with:
+
+```bash
+./target/release/plaud transcript 1795635608
+```
 
 Useful flags: `--force`, `--no-diarize`, `--no-summary`, `--language fr`.
 
@@ -155,7 +162,10 @@ If a file starts with `PLAUD.AI`, it is treated as an encrypted container and is
 Global flags:
 
 - `--device PATH` — Plaud mount point (default: auto-detect)
-- `--archive PATH` — archive directory (default: `~/Documents/PlaudArchive`)
+- `--archive PATH` — archive directory (default: saved preference or `~/Documents/PlaudArchive`)
+- `--data-dir PATH` — local data directory for speech tools (default: saved preference or `~/.local/share/plaud-decode`)
+- `--transcripts PATH` — transcriptions directory (default: saved preference, or next to each archived recording)
+- `--mcp` — run the embedded GUI debug MCP server on stdin/stdout
 
 ```bash
 plaud scan
@@ -163,10 +173,17 @@ plaud list
 plaud decode /path/to/recording.ASR -o /tmp/note.ogg
 plaud import
 plaud import --id 1795635608
+plaud clear
+plaud clear --yes
+plaud clear --id 1795635608 --yes
 plaud catalog
 plaud catalog --query call
 plaud speech setup
 plaud transcribe 1795635608
+plaud transcript 1795635608
+plaud prefs
+plaud prefs set --archive ~/Documents/PlaudArchive --data-dir ~/.local/share/plaud-decode
+plaud --mcp
 plaud memo 1795635608 \
   --title "Short call" \
   --tags "call,follow-up" \
@@ -182,9 +199,13 @@ plaud memo 1795635608 \
 
 `import` copies the original `.ASR`, writes `audio.ogg`, and creates a memo in `inbox`. Re-importing the same id or the same SHA-256 is a no-op.
 
+`clear` lists archived recordings that can be removed from the Note. `clear --yes` deletes those `.ASR` files from the USB volume after checking that the local `source.asr` copy still matches. Unarchived recordings stay on the device. Local archive copies stay on the computer.
+
 `catalog --query` matches id, title, project, summary, notes, kind, status, tags, and people.
 
 Memo status is one of `inbox`, `reviewed`, `archived`.
+
+`prefs` prints the folders currently in use. `prefs set` saves the local data, archive, and transcriptions locations. Preferences live in `~/.config/plaud-decode/preferences.json`.
 
 ## Desktop app
 
@@ -199,16 +220,28 @@ cargo run -- gui
 The window is split into three panes:
 
 1. **Library** — *On device* lists USB recordings; *Archive* lists imported memos. Search filters title, tag, and id.
-2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Play** opens the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the local summary.
-3. **Personal memo** — title, project, tags, people, status, summary, and notes. **Save memo** writes `meta.json`, `memo.md`, and `catalog.json`.
+2. **Recording** — kind, start time, duration, frames, source path. **Import & decode** archives the selected item. **Remove from device** deletes that archived file from the Note. **Play** starts the decoded Ogg file. **Transcribe & resume** runs Whisper, speaker clustering, and the local summary. After transcription, **Transcript mastering** lists each sentence with its original time frame. Play a sentence or a word to hear that clip, edit the speaker or text, then **Save transcript** or **Consolidate into memo**.
+3. **Personal memo** — title, project, tags, people, status, summary, and notes. **Save memo** writes `meta.json`, `memo.md`, and `catalog.json`. **Consolidate into memo** copies the cleaned dialogue into notes and marks an inbox item as reviewed.
 
 ![Archive memo editor](docs/images/gui-memo.png)
 
-**Import all** walks every recording currently on the device. Refresh reloads the volume and the catalog. Import runs in the background so the window stays responsive.
+**Import all** walks every recording currently on the device. **Clear archived** deletes imported notes and calls from the Note after a confirmation, so the recorder can take new recordings. Unarchived items stay on the device. Refresh reloads the volume and the catalog. Import and clear run in the background so the window stays responsive.
+
+**File → Preferences** (or the **Preferences** button) sets three folders:
+
+- **Local data** — speech models and other application files
+- **Archives** — imported recordings, decoded audio, memos, and `catalog.json`
+- **Transcriptions** — `transcript.json` and `transcript.md`, either next to each recording or in a folder of their own
+
+Saved paths apply to later CLI commands as well. Existing files stay where they are; new imports and transcripts use the folders you choose.
 
 ## Archive layout
 
-Default archive: `~/Documents/PlaudArchive`
+Default archive: `~/Documents/PlaudArchive`. Change it in Preferences or with `--archive`.
+
+Default local data: `~/.local/share/plaud-decode` (speech tools in `speech/`).
+
+Default transcriptions: next to each archived recording.
 
 ```text
 PlaudArchive/
@@ -232,6 +265,18 @@ PlaudArchive/
 ```
 
 Each memo stores title, project, tags, people, summary, notes, and status. `memo.md` is Markdown with YAML front matter, so the archive stays readable without the app.
+
+## GUI debug MCP
+
+The desktop app publishes a local debug socket with FPS, render timings, UI state, and screenshots. Press `F3` to toggle the on-screen overlay.
+
+```bash
+plaud --mcp
+# or
+cargo run -- --mcp
+```
+
+The same server is also available as `plaud-mcp` for older configs. Cursor can load it from `.cursor/mcp.json` with command `plaud` and args `["--mcp"]`. Useful tools: `gui_launch`, `gui_view`, `gui_inspect`, `gui_fps`, `gui_timings`, `gui_overlay`.
 
 ## Specs
 

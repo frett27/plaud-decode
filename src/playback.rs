@@ -7,14 +7,9 @@ const CLIP_PAD_SECS: f64 = 0.08;
 const MIN_CLIP_SECS: f64 = 0.12;
 
 /// Plays archive audio, optionally limited to a transcript time frame.
+#[derive(Default)]
 pub struct ClipPlayer {
     child: Option<Child>,
-}
-
-impl Default for ClipPlayer {
-    fn default() -> Self {
-        Self { child: None }
-    }
 }
 
 impl ClipPlayer {
